@@ -225,12 +225,21 @@ def _match_cable(cable, unit, candidates):
     return matches, incomplete
 
 
+def _name_queries(name):
+    if not name:
+        return []
+    size_query, replacements = re.subn(r"(?<=\d)\s*[*xх×]\s*(?=\d)", "х", name, flags=re.I)
+    if not replacements:
+        return [name]
+    size_query = re.sub(r"(?<=\d)\s*(?:см|мм)\.?(?=\s|[,.;)]|$)", " ", size_query, flags=re.I)
+    return list(dict.fromkeys((name, " ".join(size_query.split()))))
+
+
 def search_product(article: str, name: str = None):
     """Единственный инструмент поиска для агента. Возвращает JSON-подобный dict.
 
-    Порядок запросов: варианты написания артикула (как в счёте, без пробелов,
-    с пробелами вместо дефисов, с ведущими нулями) — при неудаче поиск по
-    наименованию. Какой вариант сработал, видно в result["query_used"].
+    Если выдача по артикулу неточная, продолжает поиск по наименованию.
+    Какой запрос вернул кандидатов, видно в result["query_used"].
     """
     key = (article or "") + "|" + (name or "")
     with _lock:
@@ -243,17 +252,19 @@ def search_product(article: str, name: str = None):
         with _lock:
             _cache[key] = (time.time(), result)
         return result
-    queries = _variants(article) if article else []
-    if name and name not in queries:
-        queries.append(name)
+    article_queries = _variants(article) if article else []
+    article_keys = {query.casefold() for query in article_queries}
+    name_queries = _name_queries(name)
+    queries = dict.fromkeys(article_queries + name_queries)
     cable = _cable_description(name or "")
+    candidates = {}
     for q in queries:
         _sleep_throttle()
         data = _search_api(q)
         if data is None: continue
         result["site_ok"] = True
         products = list(data.get("data") or [])
-        if cable and q == name:
+        if cable and q in name_queries:
             for page in range(2, (data.get("last_page") or 1) + 1):
                 _sleep_throttle()
                 next_data = _search_api(q, page=page)
@@ -261,14 +272,17 @@ def search_product(article: str, name: str = None):
                     result["incomplete"] = True
                     break
                 products.extend(next_data.get("data") or [])
-        for product in products:
-            candidate = _make_candidate(product)
-            if candidate:
-                result["candidates"].append(candidate)
-        if result["candidates"]:
-            result["found"] = True
-            result["query_used"] = q
+        matches = [candidate for product in products if (candidate := _make_candidate(product))]
+        if not matches:
+            continue
+        result["query_used"] = q
+        for candidate in matches:
+            candidates.setdefault(candidate["url"], candidate)
+        if any(str(candidate.get("article") or "").strip().casefold() in article_keys
+               for candidate in matches):
             break
+    result["candidates"] = list(candidates.values())
+    result["found"] = bool(candidates)
     with _lock:
         _cache[key] = (time.time(), result)
     return result
