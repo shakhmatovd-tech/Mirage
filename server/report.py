@@ -106,7 +106,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                 under_total += underpay
                 status = "цена совпала" if diff == 0 else "счёт ниже сайта"
             if it.get("found_by_name"):
-                status += " · найдено по названию, не по артикулу"
+                status += " · сопоставлено по названию"
             if selected_from > 1:
                 status += f" · выбран ближайший из {selected_from} подходящих"
                 code = f" (код {site['code']})" if site.get("code") else ""
@@ -151,20 +151,28 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
     }
 
 
-def _name_tokens(name):
+_DIMENSIONS = re.compile(r"(?<!\w)(\d+(?:,\d+)?(?:х\d+(?:,\d+)?)+)\s*(мм|см|м)?(?!\w)")
+
+
+def _normalize_name(name):
     name = name.lower().replace("ё", "е")
     name = re.sub(r"(?<=\d)\s*[*xх×]\s*(?=\d)", "х", name)
     name = re.sub(r"(?<=\d)\.(?=\d)", ",", name)
-    return set(re.findall(r"\w+(?:,\d+)?", name))
+    return re.sub(r"(?<=\d)(?=(?:мм|см|м)\b)", " ", name)
 
 
-def _closest_candidate(matches, item):
+def _name_tokens(name):
+    return set(re.findall(r"\w+(?:,\d+)?", _normalize_name(name)))
+
+
+def _closest_candidate(matches, item, article):
     invoice_words = _name_tokens(item["name"])
     qty = item.get("qty")
 
     def rank(candidate):
         words = _name_tokens(candidate.get("title") or "")
         similarity = len(invoice_words & words) / max(1, len(invoice_words | words))
+        article_matches = article and _norm_art(candidate.get("article")) == article
         try:
             stock = float(candidate.get("stock") or 0)
         except (TypeError, ValueError):
@@ -172,13 +180,13 @@ def _closest_candidate(matches, item):
         enough_stock = stock > 0 and (qty is None or stock >= qty)
         tier = _best_tier(candidate.get("volume_prices"), qty)
         price = tier["price"] if tier else candidate["price"]
-        return (-similarity, not enough_stock, stock <= 0, price, candidate["url"])
+        return (-similarity, not article_matches, not enough_stock, stock <= 0, price, candidate["url"])
 
     return min(matches, key=rank)
 
 
 def _pick_candidate(it: dict):
-    """Точный артикул имеет приоритет; из совпадений выбираем ближайшую карточку."""
+    """Название определяет совпадение, артикул уточняет выбор или служит запасным ключом."""
     search = it.get("search") or {}
     if search.get("match_incomplete"):
         return None
@@ -187,22 +195,40 @@ def _pick_candidate(it: dict):
     # При постраничном поиске одна карточка может попасть в выдачу повторно.
     candidates = list({candidate["url"]: candidate for candidate in candidates}.values())
     article = _norm_art(it.get("article"))
-    exact = [candidate for candidate in candidates
-             if article and _norm_art(candidate.get("article")) == article]
-    if exact:
-        matches = exact
-    elif cable_matches is not None:
-        matches = candidates
-    else:
-        words = [word for word in re.split(r"[\s,.]+", it["name"].lower()) if len(word) > 3]
-        matches = [candidate for candidate in candidates if words and
-                   sum(word in (candidate.get("title") or "").lower() for word in words) / len(words) > 0.7]
+    invoice_words = _name_tokens(it["name"])
+    significant_words = {word for word in invoice_words if len(word) > 3} or invoice_words
+    invoice_dimensions = _DIMENSIONS.findall(_normalize_name(it["name"]))
+    exact_names, partial_names, articles = [], [], []
+    for candidate in candidates:
+        title = candidate.get("title") or ""
+        words = _name_tokens(title)
+        if cable_matches is None:
+            dimensions = _DIMENSIONS.findall(_normalize_name(title))
+            size_matches = all(any(size == other and (not unit or not other_unit or unit == other_unit)
+                                   for other, other_unit in dimensions)
+                               for size, unit in invoice_dimensions)
+            if dimensions and not size_matches:
+                continue
+        else:
+            size_matches = True
 
+        if invoice_words and invoice_words == words:
+            exact_names.append(candidate)
+        elif cable_matches is not None or (
+            size_matches and significant_words and
+            sum(word in words or (word.isalpha() and any(term.startswith(word) for term in words))
+                for word in significant_words) / len(significant_words) > 0.7
+        ):
+            partial_names.append(candidate)
+        if article and _norm_art(candidate.get("article")) == article:
+            articles.append(candidate)
+
+    matches = exact_names or partial_names or articles
     if not matches:
         return None
-    it["found_by_name"] = not exact
+    it["found_by_name"] = bool(exact_names or partial_names)
     it["selected_from"] = len(matches)
-    return _closest_candidate(matches, it) if len(matches) > 1 else matches[0]
+    return _closest_candidate(matches, it, article) if len(matches) > 1 else matches[0]
 
 
 def build_xlsx(checked: List[dict], out_dir, meta: Optional[dict] = None) -> Path:

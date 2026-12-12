@@ -238,7 +238,7 @@ def _name_queries(name):
 def search_product(article: str, name: str = None):
     """Единственный инструмент поиска для агента. Возвращает JSON-подобный dict.
 
-    Если выдача по артикулу неточная, продолжает поиск по наименованию.
+    Сначала собирает выдачу по наименованию, затем уточняет по артикулу.
     Какой запрос вернул кандидатов, видно в result["query_used"].
     """
     key = (article or "") + "|" + (name or "")
@@ -255,16 +255,25 @@ def search_product(article: str, name: str = None):
     article_queries = _variants(article) if article else []
     article_keys = {query.casefold() for query in article_queries}
     name_queries = _name_queries(name)
-    queries = dict.fromkeys(article_queries + name_queries)
+    short_name = " ".join(name_queries[-1].split()[:4]) if name_queries else ""
+    if not short_name or short_name in name_queries:
+        short_name = None
+    queries = dict.fromkeys(name_queries + ([short_name] if short_name else []) + article_queries)
     cable = _cable_description(name or "")
     candidates = {}
+    exact_article_found = False
     for q in queries:
+        if q == short_name and candidates:
+            continue
+        by_name = q in name_queries or q == short_name
+        if not by_name and exact_article_found:
+            break
         _sleep_throttle()
         data = _search_api(q)
         if data is None: continue
         result["site_ok"] = True
         products = list(data.get("data") or [])
-        if cable and q in name_queries:
+        if cable and by_name:
             for page in range(2, (data.get("last_page") or 1) + 1):
                 _sleep_throttle()
                 next_data = _search_api(q, page=page)
@@ -278,9 +287,10 @@ def search_product(article: str, name: str = None):
         result["query_used"] = q
         for candidate in matches:
             candidates.setdefault(candidate["url"], candidate)
-        if any(str(candidate.get("article") or "").strip().casefold() in article_keys
-               for candidate in matches):
-            break
+        exact_article_found = exact_article_found or any(
+            str(candidate.get("article") or "").strip().casefold() in article_keys
+            for candidate in matches
+        )
     result["candidates"] = list(candidates.values())
     result["found"] = bool(candidates)
     with _lock:
@@ -357,9 +367,6 @@ def check_items(items, progress=None):
         if cable:
             # Правила единиц зависят от строки счёта, поэтому не меняем общий кеш поиска.
             matches, incomplete = _match_cable(cable, it.get("unit"), res["candidates"])
-            if article and not matches and res["query_used"] != name:
-                res = search_product("", name)
-                matches, incomplete = _match_cable(cable, it.get("unit"), res["candidates"])
             res = {**res, "cable_matches": matches,
                    "match_incomplete": incomplete or res.get("incomplete", False)}
         it = dict(it)
