@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 import jwt  # PyJWT
@@ -28,6 +29,14 @@ JWT_SECRET = os.environ.get("JWT_SECRET", secrets.token_hex(32))
 FILES_DIR = Path("generated"); FILES_DIR.mkdir(exist_ok=True)
 
 app = FastAPI(title="Virage Reconcile Mini App")
+# Фронтенд может лежать на другом домене (например, GitHub Pages) — разрешаем CORS.
+# Открыто специально: приложение публичное, авторизация и так через JWT.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 JOBS: dict = {}          # id -> {"state", "progress", "report", "error"}
 UPLOADS: dict = {}       # id -> путь к файлу счёта
 
