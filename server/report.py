@@ -292,17 +292,21 @@ def build_xlsx(checked: List[dict], out_dir, meta: Optional[dict] = None, *, rep
     ws.title = "Сверка"
     ws.append(["№ счёта", "✅/❌", "Наименование в счёте", "Артикул",
                "Наименование на сайте", "Цена в счёте", "Цена на сайте",
-               "Расхождение", "Остаток на сайте", "Статус"])
+               "Расхождение", "Остаток на сайте", "Статус", "Карточка товара"])
     for c in ws[1]: c.font = Font(bold=True)
     red = PatternFill("solid", fgColor="FDE7E7"); green = PatternFill("solid", fgColor="E5F2E6")
     for it in rep["items"]:
         ws.append([it["no"], it["flag"], it["name_invoice"], it["article"],
                    it["name_site"], it["price_invoice"], it["price_site"],
-                   it["diff_text"], it["stock"], it["status"]])
+                   it["diff_text"], it["stock"], it["status"], None])
+        if it["url"]:
+            cell = ws.cell(ws.max_row, 11, "Открыть на сайте")
+            cell.hyperlink = it["url"]
+            cell.style = "Hyperlink"
         fill = red if it["flag"] == "❌" else green if it["flag"] == "✅" else None
         if fill:
             for c in ws[ws.max_row]: c.fill = fill
-    for col, w in zip("ABCDEFGHIJ", (7, 5, 40, 14, 40, 12, 12, 18, 14, 34)):
+    for col, w in zip("ABCDEFGHIJK", (7, 5, 40, 14, 40, 12, 12, 18, 14, 34, 24)):
         ws.column_dimensions[col].width = w
     p = out_dir / f"svodka_{uuid.uuid4().hex}.xlsx"
     wb.save(p)

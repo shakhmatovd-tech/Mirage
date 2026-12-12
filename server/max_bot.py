@@ -1,0 +1,408 @@
+"""Приём счетов и повторная сверка позиций в личном чате MAX."""
+import argparse
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import logging
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Lock
+import time
+from urllib.parse import quote, urlsplit
+from uuid import uuid4
+
+import requests
+from fastapi import HTTPException, Request
+
+from agent import build_invoice_report, check_invoice
+
+API = "https://platform-api2.max.ru"
+WEBHOOK = "/api/max/webhook"
+EVENT_TYPES = ["message_created", "message_callback", "bot_started"]
+FILE_LIMIT = 25 * 1024 * 1024
+REPORT_TTL = 24 * 60 * 60
+MAX_REPORTS = 256
+LOGGER = logging.getLogger(__name__)
+REPORT_ID = r"[a-f0-9]{12}"
+HELP = "Прикрепите счёт в PDF или XLSX. Я сверю цены с «Виражом» в Красноярске и пришлю отчёт Excel."
+
+
+def webhook_secret(token):
+    return hmac.new(token.encode(), b"mirage-max-webhook-v1", hashlib.sha256).hexdigest()
+
+
+class MaxError(RuntimeError):
+    def __init__(self, status, code=""):
+        self.status = status
+        self.code = code
+        super().__init__(f"MAX API: HTTP {status}, код {code or 'не указан'}")
+
+
+def api_result(response):
+    try:
+        data = response.json()
+    except ValueError:
+        raise MaxError(response.status_code) from None
+    if not isinstance(data, dict):
+        raise MaxError(response.status_code)
+    if not 200 <= response.status_code < 300 or data.get("success") is False:
+        code = str(data.get("code", ""))
+        raise MaxError(response.status_code, code if re.fullmatch(r"[a-z0-9._-]{1,80}", code) else "")
+    return data
+
+
+def media_url(url):
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if (parsed.scheme != "https" or parsed.username or parsed.password or
+            not any(host == domain or host.endswith("." + domain)
+                    for domain in ("max.ru", "oneme.ru", "okcdn.ru")) or
+            parsed.port not in (443, None)):
+        raise ValueError("MAX не предоставил поддерживаемую ссылку на файл.")
+    return url
+
+
+class MaxApi:
+    def __init__(self, token):
+        self.headers = {"Authorization": token}
+        self.verify = os.environ.get("MAX_CA_BUNDLE") or True
+
+    def request(self, method, path, **kwargs):
+        return api_result(requests.request(
+            method, API + path, headers=self.headers, timeout=(5, 25),
+            allow_redirects=False, verify=self.verify, **kwargs,
+        ))
+
+    def send(self, user_id, text, *, buttons=(), file_token=None, reply_to=None):
+        body = {"text": text}
+        attachments = []
+        if file_token:
+            attachments.append({"type": "file", "payload": {"token": file_token}})
+        if buttons:
+            attachments.append({"type": "inline_keyboard", "payload": {"buttons": buttons}})
+        if attachments:
+            body["attachments"] = attachments
+        if reply_to:
+            body["link"] = {"type": "reply", "mid": reply_to}
+        for delay in (0, 1, 2, 4):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self.request("POST", "/messages", params={
+                    "user_id": user_id, "disable_link_preview": "true",
+                }, json=body)
+            except MaxError as exc:
+                if exc.code != "attachment.not.ready" or delay == 4:
+                    raise
+
+    def upload(self, path, filename):
+        target = self.request("POST", "/uploads", params={"type": "file"})
+        with path.open("rb") as stream:
+            response = requests.post(
+                media_url(target["url"]), files={"data": (filename, stream)},
+                timeout=(5, 40), allow_redirects=False, verify=self.verify,
+            )
+        return api_result(response).get("token") or target["token"]
+
+
+@dataclass
+class ChatReport:
+    owner: int
+    job: dict
+    created: float = field(default_factory=time.monotonic)
+    prompts: OrderedDict = field(default_factory=OrderedDict)
+    delivery_lock: Lock = field(default_factory=Lock)
+
+
+def money(amount):
+    if amount is None:
+        return "—"
+    return f"{amount:,.2f} ₽".replace(",", " ").replace(".", ",")
+
+
+def download(payload, path):
+    with requests.get(
+        media_url(payload.get("url") or ""), stream=True, timeout=(5, 20),
+        allow_redirects=False, verify=os.environ.get("MAX_CA_BUNDLE") or True,
+    ) as response:
+        if response.status_code != 200:
+            raise OSError("MAX не выдал файл")
+        count = 0
+        with path.open("wb") as stream:
+            for chunk in response.iter_content(64 * 1024):
+                count += len(chunk)
+                if count > FILE_LIMIT:
+                    raise ValueError("Файл больше 25 МБ. Отправьте счёт меньшего размера.")
+                stream.write(chunk)
+
+
+class ChatReconciler:
+    def __init__(self, api, correct_item):
+        self.api = api
+        self.correct_item = correct_item
+        self.reports = OrderedDict()
+        self.seen = OrderedDict()
+        self.lock = Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="max-chat")
+        self.slots = BoundedSemaphore(32)
+
+    def dispatch(self, event):
+        kind = event.get("update_type")
+        message = event.get("message") or {}
+        body = message.get("body") or {}
+        callback = event.get("callback") or {}
+        if kind == "message_created":
+            if (message.get("recipient") or {}).get("chat_type") != "dialog":
+                return
+            user = message.get("sender") or {}
+            key = body.get("mid")
+        elif kind == "message_callback":
+            if (message.get("recipient") or {}).get("chat_type") != "dialog":
+                return
+            user = callback.get("user") or {}
+            key = callback.get("callback_id")
+        elif kind == "bot_started":
+            user = event.get("user") or {}
+            key = (user.get("user_id"), event.get("timestamp"))
+        else:
+            return
+
+        user_id = user.get("user_id")
+        if type(user_id) is not int or user_id <= 0 or user.get("is_bot") or not key:
+            return
+        key = (kind, key)
+        with self.lock:
+            if key in self.seen:
+                return
+            if not self.slots.acquire(blocking=False):
+                raise HTTPException(503, "Очередь сверки заполнена.")
+            self.seen[key] = None
+            if len(self.seen) > 4000:
+                self.seen.popitem(last=False)
+        try:
+            self.pool.submit(self.handle, user_id, kind, event)
+        except RuntimeError as exc:
+            with self.lock:
+                self.seen.pop(key, None)
+            self.slots.release()
+            raise HTTPException(503, "Сервис останавливается.") from exc
+
+    def handle(self, user_id, kind, event):
+        try:
+            if kind == "bot_started":
+                self.api.send(user_id, HELP)
+            elif kind == "message_callback":
+                self.prompt(user_id, event["callback"])
+            else:
+                self.message(user_id, event["message"])
+        except HTTPException as exc:
+            self.send_error(user_id, str(exc.detail))
+        except ValueError as exc:
+            self.send_error(user_id, str(exc))
+        except Exception as exc:
+            # Исключения сетевой библиотеки могут содержать подписанные ссылки MAX.
+            LOGGER.warning("Обработка сообщения MAX завершилась ошибкой (%s)", type(exc).__name__)
+            self.send_error(user_id, "Не удалось выполнить операцию. Попробуйте ещё раз.")
+        finally:
+            self.slots.release()
+
+    def send_error(self, user_id, text):
+        try:
+            self.api.send(user_id, text[:400])
+        except (requests.RequestException, MaxError):
+            LOGGER.warning("Не удалось отправить сообщение об ошибке в MAX")
+
+    def get_report(self, user_id, ref):
+        with self.lock:
+            report = self.reports.get(ref)
+            if report and time.monotonic() - report.created >= REPORT_TTL:
+                del self.reports[ref]
+                report = None
+        if not report or report.owner != user_id:
+            raise ValueError("Эта сверка недоступна для уточнения. Пришлите счёт заново.")
+        return report
+
+    def message(self, user_id, message):
+        body = message["body"]
+        files = [entry["payload"] for entry in body.get("attachments") or []
+                 if entry.get("type") == "file"]
+        if files:
+            if len(files) != 1:
+                raise ValueError("Пришлите по одному счёту в сообщении.")
+            self.reconcile(user_id, files[0], body["mid"])
+            return
+        text = (body.get("text") or "").strip()
+        match = re.fullmatch(rf"/код\s+({REPORT_ID})\s+([1-9][0-9]{{0,8}})\s+([0-9]{{1,20}})", text, re.I)
+        if match:
+            ref, no, code = match.groups()
+            self.retry(user_id, ref.lower(), int(no), code)
+            return
+        download_command = re.fullmatch(rf"/отчёт\s+({REPORT_ID})", text, re.I)
+        if download_command:
+            ref = download_command[1].lower()
+            record = self.get_report(user_id, ref)
+            with record.delivery_lock:
+                report = record.job["status"]["report"]
+                self.send_report(record, ref, report)
+            return
+        link = message.get("link") or {}
+        if re.fullmatch(r"[0-9]{1,20}", text) and link.get("type") == "reply":
+            mid = (link.get("message") or {}).get("mid")
+            with self.lock:
+                target = next(((ref, entry.prompts[mid]) for ref, entry in self.reports.items()
+                               if entry.owner == user_id and mid in entry.prompts), None)
+            if target:
+                self.retry(user_id, *target, text)
+                return
+        self.api.send(user_id, HELP if not text.startswith("/код") else
+                      "Введите /код, номер сверки, номер позиции и код товара через пробел.")
+
+    def reconcile(self, user_id, payload, mid):
+        suffix = Path(payload.get("filename") or "").suffix.lower()
+        if suffix not in {".pdf", ".xlsx"}:
+            raise ValueError("Прикрепите счёт в PDF или XLSX.")
+        if (payload.get("size") or 0) > FILE_LIMIT:
+            raise ValueError("Файл больше 25 МБ. Отправьте счёт меньшего размера.")
+        self.api.send(user_id, "Счёт принят. Сверяю цены с сайтом «Виража»…", reply_to=mid)
+        with TemporaryDirectory(prefix="mirage-max-") as directory:
+            path = Path(directory) / ("invoice" + suffix)
+            download(payload, path)
+            checked, meta = check_invoice(path)
+        report = build_invoice_report(checked, meta)
+        ref = uuid4().hex[:12]
+        record = ChatReport(user_id, {"lock": Lock(), "checked": checked, "meta": meta,
+                                      "status": {"state": "done", "report": report}})
+        with self.lock:
+            self.reports[ref] = record
+            if len(self.reports) > MAX_REPORTS:
+                self.reports.popitem(last=False)
+        with record.delivery_lock:
+            self.send_report(record, ref, report, reply_to=mid)
+
+    def prompt(self, user_id, callback):
+        match = re.fullmatch(rf"mirage:({REPORT_ID}):([1-9][0-9]{{0,8}})", callback.get("payload") or "")
+        if not match:
+            return
+        self.api.request("POST", "/answers", params={"callback_id": callback["callback_id"]},
+                         json={"notification": "Уточнение позиции"})
+        ref, no_text = match.groups()
+        no = int(no_text)
+        record = self.get_report(user_id, ref)
+        with record.job["lock"]:
+            items = record.job["status"]["report"]["items"]
+            row = items[no - 1] if no <= len(items) else None
+        if not row or row.get("url"):
+            raise ValueError("Эта позиция уже уточнена или отсутствует в счёте.")
+        term = quote(row["name_invoice"], safe="")
+        buttons = [[{"type": "link", "text": "Искать на сайте",
+                     "url": "https://www.virage24.ru/search?term=" + term}]] if len(term) < 1900 else []
+        sent = self.api.send(
+            user_id,
+            f"Позиция №{no} · {row['name_invoice'][:200]}\n"
+            f"Ответьте на это сообщение кодом товара с сайта «Виража» или отправьте "
+            f"/код {ref} {no} КОД, подставив цифры вместо КОД.",
+            buttons=buttons,
+        )
+        mid = sent["message"]["body"]["mid"]
+        with self.lock:
+            record.prompts[mid] = no
+            if len(record.prompts) > 32:
+                record.prompts.popitem(last=False)
+
+    def retry(self, user_id, ref, no, code):
+        record = self.get_report(user_id, ref)
+        with record.delivery_lock:
+            report = self.correct_item(record.job, no, code)
+            row = report["items"][no - 1]
+            text = (f"Позиция №{no} · {row['name_invoice'][:180]}\n"
+                    f"В счёте {money(row['price_invoice'])}, на сайте {money(row['price_site'])}.\n"
+                    f"Разница за единицу {row['diff_text']}.\n{row['status']}")
+            self.send_report(record, ref, report, prefix=text)
+
+    def send_report(self, record, ref, report, *, prefix="", reply_to=None):
+        totals = report["summary"]
+        number = report["invoice"]["number"] or "без номера"
+        lines = [
+            f"Счёт {number[:100]} · сверка {ref}",
+            f"Позиций {len(report['items'])}. Совпали или дешевле {totals['ok']}, дороже {totals['over']}.",
+            f"Не найдено {totals['not_found']}, не подтверждено {totals['unverified']}.",
+            f"Переплата {money(totals['overpay_total'])}.",
+        ]
+        if prefix:
+            lines.insert(0, prefix + "\n")
+        if report["notes"]:
+            lines.append(report["notes"][0][:240])
+        missing = [row for row in report["items"] if not row.get("url")]
+        buttons = [[{"type": "callback", "text": f"Уточнить №{row['no']}",
+                     "payload": f"mirage:{ref}:{row['no']}"}] for row in missing[:5]]
+        if missing:
+            lines.append("Позиции для уточнения")
+            lines.extend(f"№{row['no']} · {row['name_invoice'][:140]}" for row in missing[:5])
+            if len(missing) > 5:
+                lines.append(f"Ещё {len(missing) - 5} позиций — в Excel.")
+            lines.append(f"Для любой позиции без карточки отправьте /код {ref} НОМЕР КОД.")
+        text = "\n".join(lines)
+        try:
+            token = self.api.upload(Path(report["xlsx_url"].lstrip("/")), f"svodka_{ref}.xlsx")
+            self.api.send(record.owner, text, buttons=buttons, file_token=token, reply_to=reply_to)
+        except (MaxError, requests.RequestException, OSError, KeyError, ValueError):
+            self.api.send(record.owner, text + f"\nExcel пока не отправлен. Повторите /отчёт {ref}.",
+                          buttons=buttons, reply_to=reply_to)
+
+
+def attach_chat_webhook(app, token, correct_item):
+    service = ChatReconciler(MaxApi(token), correct_item) if token else None
+    secret = webhook_secret(token) if token else ""
+
+    @app.post(WEBHOOK, include_in_schema=False)
+    async def max_webhook(request: Request):
+        if not service:
+            raise HTTPException(503, "Бот MAX не настроен.")
+        supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
+        if not hmac.compare_digest(supplied.encode(), secret.encode()):
+            raise HTTPException(403)
+        try:
+            event = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "Некорректное событие MAX.") from exc
+        if not isinstance(event, dict):
+            raise HTTPException(400)
+        service.dispatch(event)
+        return {"ok": True}
+
+
+def register():
+    parser = argparse.ArgumentParser(description="Подписать бота Mirage на события MAX")
+    parser.add_argument("origin", help="Публичный HTTPS-адрес Mirage, например https://mirage.e5k.ru")
+    args = parser.parse_args()
+    parsed = urlsplit(args.origin)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.path not in ("", "/")
+            or parsed.query or parsed.fragment or parsed.username or parsed.password):
+        parser.error("Укажите только публичный HTTPS-адрес Mirage.")
+    token = os.environ.get("MAX_BOT_TOKEN")
+    if not token:
+        parser.exit(1, "MAX_BOT_TOKEN не задан.\n")
+    url = args.origin.rstrip("/") + WEBHOOK
+    api = MaxApi(token)
+    try:
+        subscriptions = api.request("GET", "/subscriptions").get("subscriptions", [])
+        if any(s.get("url") != url and set(s.get("update_types") or EVENT_TYPES) & set(EVENT_TYPES)
+               for s in subscriptions):
+            parser.exit(1, "У бота есть другая подписка на сообщения MAX. Проверьте её перед подключением.\n")
+        existing = next((s for s in subscriptions if s.get("url") == url), {})
+        update_types = sorted(set(EVENT_TYPES) | set(existing.get("update_types") or []))
+        api.request("POST", "/subscriptions", json={
+            "url": url, "update_types": update_types, "secret": webhook_secret(token),
+        })
+    except (MaxError, requests.RequestException) as exc:
+        detail = str(exc) if isinstance(exc, MaxError) else type(exc).__name__
+        parser.exit(1, f"MAX не принял подписку ({detail}).\n")
+    print("Подписка MAX активирована.")
+
+
+if __name__ == "__main__":
+    register()

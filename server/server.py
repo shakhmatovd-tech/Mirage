@@ -25,6 +25,7 @@ from pydantic import BaseModel
 import jwt  # PyJWT
 
 from agent import build_invoice_report, check_invoice
+from max_bot import attach_chat_webhook
 from report import PriceCheckError
 from site_checker import find_product_by_code
 
@@ -144,7 +145,11 @@ def retry_item(job_id: str, item_no: int, correction: RetryItemRequest, request:
     job = JOBS.get(job_id)
     if not job or not hmac.compare_digest(job["owner"], owner):
         raise HTTPException(404, "Отчёт недоступен. Загрузите счёт заново.")
-    code = correction.code.strip()
+    return correct_item(job, item_no, correction.code)
+
+
+def correct_item(job: dict, item_no: int, code: str):
+    code = code.strip()
     if not re.fullmatch(r"[0-9]{1,20}", code):
         raise HTTPException(400, "Введите числовой код товара с сайта «Виража».")
 
@@ -172,6 +177,9 @@ def retry_item(job_id: str, item_no: int, correction: RetryItemRequest, request:
             raise HTTPException(422, str(exc)) from exc
         job.update(checked=checked, status={"state": "done", "report": report})
     return report
+
+
+attach_chat_webhook(app, BOT_TOKEN, correct_item)
 
 
 @app.get("/generated/{fname}")
