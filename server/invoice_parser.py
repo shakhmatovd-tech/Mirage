@@ -1,6 +1,7 @@
-"""Парсинг счёта (PDF/Excel) -> список позиций."""
+"""Парсинг счёта (PDF/Excel) -> список позиций + метаданные (номер, НДС)."""
 from pathlib import Path
 from typing import List
+import re
 
 SCHEMA = {
     "name": str, "article": str | None, "qty": float | None,
@@ -9,11 +10,45 @@ SCHEMA = {
 }
 
 
-def parse_invoice(path: Path) -> List[dict]:
+def parse_invoice(path) -> List[dict]:
+    path = Path(path)
     ext = path.suffix.lower()
     if ext in (".xlsx", ".xls"):
         return _parse_excel(path)
     return _parse_pdf(path)
+
+
+def invoice_meta(path) -> dict:
+    """Номер счёта и ставка НДС из шапки файла.
+
+    Ошибки распознавания не критичны: поля остаются None, фронтенд покажет
+    «уточняется».
+    """
+    path = Path(path)
+    number, vat = None, None
+    try:
+        if path.suffix.lower() in (".xlsx", ".xls"):
+            import openpyxl
+            ws = openpyxl.load_workbook(path, data_only=True).active
+            texts = []
+            for row in ws.iter_rows(min_row=1, max_row=30, max_col=15, values_only=True):
+                texts.extend(str(c) for c in row if c is not None)
+            blob = "\n".join(texts)
+        else:
+            import pdfplumber
+            with pdfplumber.open(path) as pdf:
+                blob = "\n".join((p.extract_text() or "") for p in pdf.pages[:2])
+        m = re.search(r"(?:сч[её]т|счет)\D{0,30}?№\s*([A-Za-zА-Яа-я0-9\-\/_.]+)",
+                      blob, re.I | re.S)
+        if m: number = m.group(1).strip(" .,;:")
+        m2 = re.search(r"НДС\s*(\d{1,2}(?:[.,]\d)?)\s*%", blob, re.I)
+        if m2:
+            vat = f"НДС {m2.group(1).replace(',', '.')}%"
+        elif re.search(r"без\s*НДС", blob, re.I):
+            vat = "без НДС"
+    except Exception:
+        pass
+    return {"number": number, "vat_note": vat}
 
 
 def _norm_header(h: str) -> str:
