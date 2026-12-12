@@ -25,6 +25,7 @@ from pydantic import BaseModel
 import jwt  # PyJWT
 
 from agent import build_invoice_report, check_invoice
+from report import PriceCheckError
 from site_checker import find_product_by_code
 
 BOT_TOKEN = os.environ.get("MAX_BOT_TOKEN", "")
@@ -165,7 +166,10 @@ def retry_item(job_id: str, item_no: int, correction: RetryItemRequest, request:
             raise HTTPException(503, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
-        report = build_invoice_report(checked, job["meta"])
+        try:
+            report = build_invoice_report(checked, job["meta"])
+        except PriceCheckError as exc:
+            raise HTTPException(422, str(exc)) from exc
         job.update(checked=checked, status={"state": "done", "report": report})
     return report
 

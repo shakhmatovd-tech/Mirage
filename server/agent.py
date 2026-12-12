@@ -95,6 +95,6 @@ def reconcile_invoice(path: Path, progress=None):
 
 def build_invoice_report(checked, meta):
     report = build_report(checked, meta)
-    xlsx_path = build_xlsx(checked, Path("generated"), meta)
+    xlsx_path = build_xlsx(checked, Path("generated"), meta, report=report)
     report["xlsx_url"] = "/" + str(xlsx_path)
     return report

@@ -47,9 +47,11 @@ function show(id) {
     (s) => { $(s).hidden = s !== id; }
   );
 }
+let toastTimer;
 function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.hidden = false;
-  setTimeout(() => { t.hidden = true; }, 4000);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 5000);
 }
 function rub(v) {
   return v == null ? "—" : v.toLocaleString("ru-RU", { minimumFractionDigits: 2 }) + " ₽";
@@ -249,7 +251,7 @@ async function retryByCode(itemNo, form) {
   const buttons = $("items-table").querySelectorAll(".code-retry-form button[type=submit]");
   if (!jobId || submit.disabled) return;
   buttons.forEach((button) => { button.disabled = true; });
-  message.textContent = "Ищем по коду…";
+  message.textContent = "Ищем по коду и сверяем цену…";
   try {
     const response = await fetch(API + "/api/reconcile/" + jobId + "/items/" + itemNo + "/retry", {
       method: "POST",
@@ -262,17 +264,30 @@ async function retryByCode(itemNo, form) {
     }
     if (activeJobId !== jobId) return;
 
+    const updated = data.items.find((item) => item.no === itemNo);
     const forms = $("items-table").querySelectorAll(".code-retry-form");
     const drafts = new Map(Array.from(forms, (entry) => [entry.dataset.itemNo, entry.elements.code.value]));
     const scrollPosition = window.scrollY;
     render(data, drafts);
     window.scrollTo(0, scrollPosition);
-    toast("Позиция найдена, отчёт обновлён");
+    toast(priceCheckMessage(updated));
   } catch (error) {
     if (activeJobId === jobId) message.textContent = error.message || "Не удалось повторить поиск";
   } finally {
     buttons.forEach((button) => { button.disabled = false; });
   }
+}
+
+function priceCheckMessage(item) {
+  if (!item || !Number.isFinite(item.diff) || !Number.isFinite(item.price_invoice) ||
+      !Number.isFinite(item.price_site) || item.price_site <= 0) {
+    return "Цены не удалось сверить. Проверьте позицию в отчёте.";
+  }
+  const prefix = "Позиция " + item.no + ". ";
+  if (item.diff === 0) return prefix + "Цены совпадают — " + rub(item.price_site) + ".";
+  const result = item.diff > 0 ? "В счёте дороже на " : "В счёте дешевле на ";
+  return prefix + result + rub(Math.abs(item.diff)) + " за единицу. " +
+    "В счёте " + rub(item.price_invoice) + ", на сайте " + rub(item.price_site) + ".";
 }
 
 async function copyText(text) {

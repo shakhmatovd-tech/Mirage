@@ -11,6 +11,7 @@
 import datetime
 import uuid
 import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import List, Optional
 
@@ -27,13 +28,34 @@ SCHEMA = {
                "base_price_for_reference": "float|null",
                "price_invoice": "float|null",
                "price_site": "float|null", "diff": "float|null",
-               "diff_pct": "float|null", "diff_text": "str|null",
+               "diff_pct": "float|null", "diff_text": "str|null", "line_diff": "float|null",
                "stock": "str|null", "status": "str", "warnings": ["str"]}],
     "notes": ["str"],
 }
 
 _PACK_UNITS = {"упак", "уп", "пач", "пачка", "компл", "комплект", "набор", "наб"}
 _STOCK_UNITS = {"шт", "штука", "штук"}
+_CENT = Decimal("0.01")
+
+
+class PriceCheckError(ValueError):
+    """Ручной выбор нельзя сохранить без сверки цены."""
+
+
+def _price(value):
+    if value is None:
+        return None
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount <= 0:
+            return None
+        return amount.quantize(_CENT, rounding=ROUND_HALF_UP) or None
+    except InvalidOperation:
+        return None
+
+
+def _rub(amount):
+    return f"{amount:.2f} ₽".replace(".", ",")
 
 
 def _norm_art(a) -> str:
@@ -47,7 +69,8 @@ def _best_tier(volume_prices, qty: float):
     hit = None
     for t in volume_prices:
         try:
-            if qty >= float(t.get("from", 1)):
+            threshold = float(t.get("from", 1))
+            if qty >= threshold and (hit is None or threshold > float(hit.get("from", 1))):
                 hit = t
         except (TypeError, ValueError):
             continue
@@ -59,7 +82,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
     items, notes = [], []
     s_ok = s_over = s_nf = s_unverified = 0
-    overpay_total = under_total = 0.0
+    overpay_total = under_total = Decimal(0)
     for i, it in enumerate(checked, 1):
         site = _pick_candidate(it)
         selected_from = it.get("selected_from", 0)
@@ -67,24 +90,31 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         if it.get("qty_restored"): warnings.append("количество восстановлено из суммы")
         if not it.get("cross_ok", True): warnings.append("количество × цена ≠ сумма строки")
 
+        qty = it.get("qty")
+        if qty is not None and qty <= 0:
+            qty = None
+        price_inv = _price(it.get("price"))
+        base_price = _price((site or {}).get("price"))
+        tiers = (site or {}).get("volume_prices")
+        tier = _best_tier(tiers, qty)
+        price_site = _price(tier["price"]) if tier else base_price
+        diff = diff_pct = line_diff = None
         inv_unit = (it.get("unit") or "").strip().lower().rstrip(".")
-        if site:
-            site_unit = (site.get("unit") or "").strip().lower()
-            if site_unit == "шт" and inv_unit in _PACK_UNITS:
-                warnings.append(f"единицы различаются: в счёте «{it.get('unit')}», "
-                                f"на сайте «{site_unit}» — перепроверьте пересчёт")
-
-        price_inv, base_price = it.get("price"), (site or {}).get("price")
-        price_site = base_price
-        tier = _best_tier((site or {}).get("volume_prices"), it.get("qty")) if site else None
-        if tier:
-            price_site = tier["price"]
-            warnings.append(f"сверка по объёмной цене (от {tier['from']}): "
-                            f"{tier['price']} ₽; базовая {base_price} ₽")
-        diff = diff_pct = None
-        if price_inv is not None and price_site:
-            diff = round(price_inv - price_site, 2)
-            diff_pct = round(diff / price_site * 100, 1)
+        site_unit = ((site or {}).get("unit") or "").strip().lower().rstrip(".")
+        issue = None
+        if price_inv is None:
+            issue = "в счёте нет корректной цены за единицу"
+        elif tiers and qty is None:
+            issue = "без количества в счёте нельзя выбрать объёмную или обычную цену"
+            price_site = None
+        elif price_site is None:
+            issue = "на сайте нет действующей цены для количества из счёта"
+        elif ((site_unit in _STOCK_UNITS and inv_unit in _PACK_UNITS) or
+              (inv_unit in _STOCK_UNITS and site_unit in _PACK_UNITS)):
+            issue = f"единицы различаются, в счёте «{inv_unit}», на сайте «{site_unit}»"
+        if tier and price_site is not None:
+            base_note = f", базовая {_rub(base_price)}" if base_price is not None else ""
+            warnings.append(f"объёмная цена от {tier['from']} — {_rub(price_site)}{base_note}")
         if site is None:
             flag = ""
             if it.get("search", {}).get("match_incomplete"):
@@ -93,20 +123,33 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             else:
                 s_nf += 1
                 status = "позиция не найдена на сайте"
+        elif issue:
+            status = "Цены не сверены — " + issue
+            if it.get("manual_candidate"):
+                raise PriceCheckError(status)
+            flag = ""
+            s_unverified += 1
         else:
-            overpay = round((price_inv - price_site) * (it.get("qty") or 0), 2) \
-                      if price_inv is not None else 0
-            if diff is not None and diff > 0:
+            diff = price_inv - price_site
+            diff_pct = (diff / price_site * 100).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+            if qty is not None:
+                line_diff = (diff * Decimal(str(qty))).quantize(_CENT, rounding=ROUND_HALF_UP)
+            else:
+                warnings.append("нет количества, разница за строку не рассчитана")
+            if diff > 0:
                 flag, s_over = "❌", s_over + 1
-                status = f"цена выше сайта: переплата {overpay} ₽ за строку"
-                overpay_total += overpay
+                status = "в счёте дороже"
+                if line_diff is not None:
+                    status += f" · переплата за строку {_rub(line_diff)}"
+                    overpay_total += line_diff
             else:
                 flag, s_ok = "✅", s_ok + 1
-                underpay = -overpay if price_inv is not None else 0
-                under_total += underpay
-                status = "цена совпала" if diff == 0 else "счёт ниже сайта"
+                status = "цены совпадают" if diff == 0 else "в счёте дешевле"
+                if diff < 0 and line_diff is not None:
+                    status += f" · экономия за строку {_rub(-line_diff)}"
+                    under_total -= line_diff
             if it.get("manual_candidate"):
-                status += f" · найдено по коду «Виража» {site['code']}"
+                status += f" · код «Виража» {site['code']} · {site['title']}"
             elif it.get("found_by_name"):
                 status += " · сопоставлено по названию"
             if selected_from > 1:
@@ -116,7 +159,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                              f"из {selected_from} подходящих товаров.")
         if warnings:
             status += " · " + "; ".join(warnings)
-        diff_text = (f"{'+' if diff and diff > 0 else ''}{diff} ₽ ({diff_pct}%)"
+        diff_text = (f"{'+' if diff > 0 else ''}{diff:.2f} ₽ ({diff_pct}%)".replace(".", ",")
                      if diff is not None else None)
         items.append({
             "no": i, "flag": flag, "name_invoice": it["name"],
@@ -124,9 +167,12 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "url": (site or {}).get("url"), "found_by_name": it.get("found_by_name", False),
             "ambiguous_match": False, "selected_from": selected_from,
             "match_incomplete": bool(site is None and it.get("search", {}).get("match_incomplete")),
-            "base_price_for_reference": base_price,
-            "price_invoice": price_inv, "price_site": price_site,
-            "diff": diff, "diff_pct": diff_pct, "diff_text": diff_text,
+            "base_price_for_reference": float(base_price) if base_price is not None else None,
+            "price_invoice": float(price_inv) if price_inv is not None else None,
+            "price_site": float(price_site) if price_site is not None else None,
+            "diff": float(diff) if diff is not None else None,
+            "diff_pct": float(diff_pct) if diff_pct is not None else None, "diff_text": diff_text,
+            "line_diff": float(line_diff) if line_diff is not None else None,
             "stock": (site or {}).get("stock_text"), "status": status, "warnings": warnings,
         })
         if site and site.get("stock") is not None and it.get("qty") is not None:
@@ -137,8 +183,8 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                                  f"количества в счёте — перепроверьте наличие")
             except (TypeError, ValueError):
                 pass
-    if not any("сайт" in n for n in notes) and checked and \
-            all(it.get("search", {}).get("site_ok") is False for it in checked):
+    if checked and all(not it.get("manual_candidate") and it.get("search", {}).get("site_ok") is False
+                       for it in checked):
         notes.append("Сайт был недоступен — цены не проверены, отчёт неполный")
     return {
         "invoice": {"number": meta.get("number"), "items": len(items),
@@ -147,8 +193,8 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         "region": "Красноярск (www.virage24.ru)",
         "summary": {"ok": s_ok, "over": s_over, "not_found": s_nf,
                     "ambiguous": 0, "unverified": s_unverified,
-                    "overpay_total": round(overpay_total, 2),
-                    "under_total": round(under_total, 2)},
+                    "overpay_total": float(overpay_total),
+                    "under_total": float(under_total)},
         "items": items, "notes": notes,
     }
 
@@ -182,7 +228,8 @@ def _closest_candidate(matches, item, article):
         enough_stock = stock > 0 and (qty is None or stock >= qty)
         tier = _best_tier(candidate.get("volume_prices"), qty)
         price = tier["price"] if tier else candidate["price"]
-        return (-similarity, not article_matches, not enough_stock, stock <= 0, price, candidate["url"])
+        return (-similarity, not article_matches, not enough_stock, stock <= 0,
+                price if price is not None else float("inf"), candidate["url"])
 
     return min(matches, key=rank)
 
@@ -236,11 +283,11 @@ def _pick_candidate(it: dict):
     return _closest_candidate(matches, it, article) if len(matches) > 1 else matches[0]
 
 
-def build_xlsx(checked: List[dict], out_dir, meta: Optional[dict] = None) -> Path:
+def build_xlsx(checked: List[dict], out_dir, meta: Optional[dict] = None, *, report=None) -> Path:
     import openpyxl
     from openpyxl.styles import Font, PatternFill
     out_dir = Path(out_dir)
-    rep = build_report(checked, meta)
+    rep = report if report is not None else build_report(checked, meta)
     wb = openpyxl.Workbook(); ws = wb.active
     ws.title = "Сверка"
     ws.append(["№ счёта", "✅/❌", "Наименование в счёте", "Артикул",

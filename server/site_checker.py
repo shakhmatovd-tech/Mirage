@@ -4,7 +4,7 @@
 JSON-API поиска и страницы товаров), а не модель. Сниппеты, кеш поисковых
 систем и сохранённые копии страниц не используются вообще.
 """
-import json, re, time, threading, urllib.parse
+import json, math, re, time, threading, urllib.parse
 from decimal import Decimal
 import requests
 from bs4 import BeautifulSoup
@@ -41,7 +41,7 @@ def _get(url: str, tries: int = 2):
         raise ValueError(f"Запрещённый домен: {parsed.hostname}")
     for i in range(tries):
         try:
-            r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=20, allow_redirects=False)
             if r.status_code == 200: return r.text
         except requests.RequestException:
             pass
@@ -49,13 +49,13 @@ def _get(url: str, tries: int = 2):
     return None
 
 
-def verify_region() -> bool:
+def verify_region(*, retry_failed=False) -> bool:
     """Подтверждение региона по содержимому сайта (город на главной странице).
 
     Один раз за процесс; результат кешируется. False — регион не подтверждён,
     поиск отключается (сверка пометит сайт недоступным).
     """
-    if _region_state[0] is not None:
+    if _region_state[0] is not None and not (retry_failed and _region_state[0] is False):
         return _region_state[0]
     html = _get(BASE + "/")
     ok = bool(html and REGION_KEYWORD in html)
@@ -72,7 +72,7 @@ def _search_api(term: str, page: int = 1):
         raise ValueError(f"Запрещённый домен: {parsed.hostname}")
     for i in range(2):
         try:
-            r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=20, allow_redirects=False)
             if r.status_code == 200:
                 return r.json()
         except (requests.RequestException, ValueError):
@@ -85,11 +85,18 @@ def _price_tiers(prices):
     """[(quantity_from, price)] из ответа API, отсортировано по порогу."""
     tiers = []
     for p in prices or []:
-        q = p.get("quantity_from") or 1
         try:
-            tiers.append((int(q), float(p.get("price"))))
+            q = int(p.get("quantity_from") or 1)
         except (TypeError, ValueError):
             continue
+        try:
+            price = float(p.get("price"))
+        except (TypeError, ValueError):
+            price = None
+        # Не подменяем недоступную цену достигнутого порога розничной ценой.
+        if price is not None and (not math.isfinite(price) or price <= 0):
+            price = None
+        tiers.append((q, price))
     tiers.sort(key=lambda t: t[0])
     return tiers
 
@@ -117,8 +124,9 @@ def _variants(article: str):
 
 def _make_candidate(it: dict) -> dict | None:
     tiers = _price_tiers(it.get("prices"))
-    if not tiers:
+    if not any(price is not None for _, price in tiers):
         return None
+    base = tiers[0][1] if tiers[0][0] <= 1 else None
     rem = it.get("remainder") or {}
     unit = (it.get("measure") or {}).get("symbol_rus")
     return {
@@ -126,9 +134,9 @@ def _make_candidate(it: dict) -> dict | None:
         "title": (it.get("title") or "")[:200],
         "article": it.get("article"),
         "code": it.get("code"),
-        "price": tiers[0][1],                       # базовая цена (от 1 шт)
+        "price": base,
         "volume_prices": [
-            {"from": f, "price": p, "base": tiers[0][1]} for f, p in tiers if f > 1
+            {"from": f, "price": p, "base": base} for f, p in tiers if f > 1
         ],
         "stock": rem.get("sum"),
         "stock_text": _stock_text(rem, unit or "шт"),
@@ -235,7 +243,7 @@ def _name_queries(name):
     return list(dict.fromkeys((name, " ".join(size_query.split()))))
 
 
-def search_product(article: str, name: str = None):
+def search_product(article: str, name: str = None, *, refresh=False):
     """Единственный инструмент поиска для агента. Возвращает JSON-подобный dict.
 
     Сначала собирает выдачу по наименованию, затем уточняет по артикулу.
@@ -243,11 +251,11 @@ def search_product(article: str, name: str = None):
     """
     key = (article or "") + "|" + (name or "")
     with _lock:
-        if key in _cache and time.time() - _cache[key][0] < CACHE_TTL:
+        if not refresh and key in _cache and time.time() - _cache[key][0] < CACHE_TTL:
             return _cache[key][1]
     result = {"query_article": article, "found": False, "candidates": [],
               "site_ok": False, "query_used": None}
-    if not verify_region():
+    if not verify_region(retry_failed=refresh):
         # регион не подтверждён по содержимому сайта — сверки не делаем
         with _lock:
             _cache[key] = (time.time(), result)
@@ -287,6 +295,8 @@ def search_product(article: str, name: str = None):
         result["query_used"] = q
         for candidate in matches:
             candidates.setdefault(candidate["url"], candidate)
+        if not name and any(str(c.get("code")) == article for c in matches):
+            break
         exact_article_found = exact_article_found or any(
             str(candidate.get("article") or "").strip().casefold() in article_keys
             for candidate in matches
@@ -299,8 +309,8 @@ def search_product(article: str, name: str = None):
 
 
 def find_product_by_code(code: str, item: dict):
-    """Ищет по коду карточки «Виража», без выбора похожего товара."""
-    result = search_product(code)
+    """Запрашивает актуальные цены по коду, даже если его уже искали в этом счёте."""
+    result = search_product(code, refresh=True)
     if not result["site_ok"]:
         raise ConnectionError("Сайт «Вираж» не ответил. Повторите поиск позже.")
     matches = [candidate for candidate in result["candidates"]
