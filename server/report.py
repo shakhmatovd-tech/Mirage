@@ -23,6 +23,7 @@ SCHEMA = {
     "items": [{"no": "int", "flag": "str", "name_invoice": "str",
                "article": "str|null", "name_site": "str|null", "url": "str|null",
                "found_by_name": "bool", "ambiguous_match": "bool", "match_incomplete": "bool",
+               "selected_from": "int",
                "base_price_for_reference": "float|null",
                "price_invoice": "float|null",
                "price_site": "float|null", "diff": "float|null",
@@ -57,10 +58,11 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
     meta = meta or {}
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
     items, notes = [], []
-    s_ok = s_over = s_nf = s_ambiguous = s_unverified = 0
+    s_ok = s_over = s_nf = s_unverified = 0
     overpay_total = under_total = 0.0
     for i, it in enumerate(checked, 1):
         site = _pick_candidate(it)
+        selected_from = it.get("selected_from", 0)
         warnings = []
         if it.get("qty_restored"): warnings.append("количество восстановлено из суммы")
         if not it.get("cross_ok", True): warnings.append("количество × цена ≠ сумма строки")
@@ -85,10 +87,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             diff_pct = round(diff / price_site * 100, 1)
         if site is None:
             flag = ""
-            if it.get("ambiguous_match"):
-                s_ambiguous += 1
-                status = "несколько подходящих товаров — нужно уточнить позицию"
-            elif it.get("search", {}).get("match_incomplete"):
+            if it.get("search", {}).get("match_incomplete"):
                 s_unverified += 1
                 status = "не удалось подтвердить характеристики или единицу продажи"
             else:
@@ -108,6 +107,11 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                 status = "цена совпала" if diff == 0 else "счёт ниже сайта"
             if it.get("found_by_name"):
                 status += " · найдено по названию, не по артикулу"
+            if selected_from > 1:
+                status += f" · выбран ближайший из {selected_from} подходящих"
+                code = f" (код {site['code']})" if site.get("code") else ""
+                notes.append(f"Позиция {i}: автоматически выбран «{site['title']}»{code} "
+                             f"из {selected_from} подходящих товаров.")
         if warnings:
             status += " · " + "; ".join(warnings)
         diff_text = (f"{'+' if diff and diff > 0 else ''}{diff} ₽ ({diff_pct}%)"
@@ -116,7 +120,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "no": i, "flag": flag, "name_invoice": it["name"],
             "article": it.get("article"), "name_site": (site or {}).get("title"),
             "url": (site or {}).get("url"), "found_by_name": it.get("found_by_name", False),
-            "ambiguous_match": bool(it.get("ambiguous_match")),
+            "ambiguous_match": False, "selected_from": selected_from,
             "match_incomplete": bool(it.get("search", {}).get("match_incomplete")),
             "base_price_for_reference": base_price,
             "price_invoice": price_inv, "price_site": price_site,
@@ -131,14 +135,6 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                                  f"количества в счёте — перепроверьте наличие")
             except (TypeError, ValueError):
                 pass
-        if it.get("ambiguous_match"):
-            candidates = "; ".join(
-                f"{candidate['title']} (код {candidate['code']})"
-                if candidate.get("code") else candidate["title"]
-                for candidate in it["ambiguous_match"]
-            )
-            notes.append(f"Позиция {i}: найдено несколько подходящих товаров. "
-                         f"Уточните вариант. Найдены: {candidates}")
     if not any("сайт" in n for n in notes) and checked and \
             all(it.get("search", {}).get("site_ok") is False for it in checked):
         notes.append("Сайт был недоступен — цены не проверены, отчёт неполный")
@@ -148,15 +144,41 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         "checked_at": now.strftime("%d.%m.%Y %H:%M (Красноярск)"),
         "region": "Красноярск (www.virage24.ru)",
         "summary": {"ok": s_ok, "over": s_over, "not_found": s_nf,
-                    "ambiguous": s_ambiguous, "unverified": s_unverified,
+                    "ambiguous": 0, "unverified": s_unverified,
                     "overpay_total": round(overpay_total, 2),
                     "under_total": round(under_total, 2)},
         "items": items, "notes": notes,
     }
 
 
+def _name_tokens(name):
+    name = name.lower().replace("ё", "е")
+    name = re.sub(r"(?<=\d)\s*[*xх×]\s*(?=\d)", "х", name)
+    name = re.sub(r"(?<=\d)\.(?=\d)", ",", name)
+    return set(re.findall(r"\w+(?:,\d+)?", name))
+
+
+def _closest_candidate(matches, item):
+    invoice_words = _name_tokens(item["name"])
+    qty = item.get("qty")
+
+    def rank(candidate):
+        words = _name_tokens(candidate.get("title") or "")
+        similarity = len(invoice_words & words) / max(1, len(invoice_words | words))
+        try:
+            stock = float(candidate.get("stock") or 0)
+        except (TypeError, ValueError):
+            stock = 0
+        enough_stock = stock > 0 and (qty is None or stock >= qty)
+        tier = _best_tier(candidate.get("volume_prices"), qty)
+        price = tier["price"] if tier else candidate["price"]
+        return (-similarity, not enough_stock, stock <= 0, price, candidate["url"])
+
+    return min(matches, key=rank)
+
+
 def _pick_candidate(it: dict):
-    """Точный артикул имеет приоритет. Неоднозначные позиции не сверяются."""
+    """Точный артикул имеет приоритет; из совпадений выбираем ближайшую карточку."""
     search = it.get("search") or {}
     if search.get("match_incomplete"):
         return None
@@ -167,25 +189,20 @@ def _pick_candidate(it: dict):
     article = _norm_art(it.get("article"))
     exact = [candidate for candidate in candidates
              if article and _norm_art(candidate.get("article")) == article]
-    if len(exact) > 1:
-        it["ambiguous_match"] = exact
-        return None
     if exact:
-        return exact[0]
-
-    matches = cable_matches
-    if matches is None:
+        matches = exact
+    elif cable_matches is not None:
+        matches = candidates
+    else:
         words = [word for word in re.split(r"[\s,.]+", it["name"].lower()) if len(word) > 3]
         matches = [candidate for candidate in candidates if words and
                    sum(word in (candidate.get("title") or "").lower() for word in words) / len(words) > 0.7]
-    else:
-        matches = candidates
-    if len(matches) > 1:
-        it["ambiguous_match"] = matches
-    elif matches:
-        it["found_by_name"] = True
-        return matches[0]
-    return None
+
+    if not matches:
+        return None
+    it["found_by_name"] = not exact
+    it["selected_from"] = len(matches)
+    return _closest_candidate(matches, it) if len(matches) > 1 else matches[0]
 
 
 def build_xlsx(checked: List[dict], out_dir, meta: Optional[dict] = None) -> Path:
