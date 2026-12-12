@@ -1,7 +1,11 @@
 /* Сверка счетов — мини-приложение MAX. Без сборщиков: чистый JS. */
 "use strict";
 
-const API = ""; // тот же origin, что и хостинг мини-приложения (проксируется бэкендом)
+// Адрес бэкенда: ?api=https://адрес-бэкенда в URL (запоминается) или same-origin.
+// GitHub Pages — статический хостинг, без ?api= запросы пойдут в никуда.
+const qsApi = new URLSearchParams(location.search).get("api");
+if (qsApi) localStorage.setItem("api_base", qsApi);
+const API = qsApi || localStorage.getItem("api_base") || ""; // same-origin по умолчанию
 const $ = (id) => document.getElementById(id);
 let token = null;
 let lastResult = null;
@@ -64,6 +68,10 @@ $("file").addEventListener("change", (e) => {
 
 $("btn-go").addEventListener("click", async () => {
   if (!pickedFile) return;
+  if (!API) {
+    toast("Бэкенд не подключён: откройте приложение с ?api=https://адрес-бэкенда");
+    return;
+  }
   try {
     show("screen-progress");
     $("progress-text").textContent = "Авторизация…";
@@ -162,7 +170,7 @@ function render(rep) {
   if (rep.xlsx_url) {
     bx.hidden = false;
     bx.onclick = () => {
-      const url = location.origin + rep.xlsx_url;
+      const url = (API || location.origin) + rep.xlsx_url;
       if (inMax() && window.WebApp.downloadFile)
         window.WebApp.downloadFile(url, "svodka_" + Date.now() + ".xlsx");
       else window.open(url, "_blank");
