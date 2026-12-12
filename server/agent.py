@@ -61,6 +61,8 @@ def reconcile_invoice(path: Path, progress=None):
     """Полный пайплайн: счёт -> позиции -> проверка на сайте -> отчёт."""
     if progress: progress("Читаем счёт…")
     items = parse_invoice(path)
+    if not items:
+        raise ValueError("Не удалось распознать позиции счёта. Загрузите Excel или PDF с текстовой таблицей.")
     meta = invoice_meta(path)
 
     n = len(items)
