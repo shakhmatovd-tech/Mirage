@@ -168,7 +168,7 @@ function render(rep, codeDrafts = new Map()) {
       "<td>" + esc(it.status) + "</td>";
     if (it.url) tr.addEventListener("click", () => openLink(it.url));
     tb.appendChild(tr);
-    if (!it.url && activeJobId) tb.appendChild(codeRetryRow(it.no, codeDrafts.get(String(it.no))));
+    if (!it.url && activeJobId) tb.appendChild(codeRetryRow(it, codeDrafts.get(String(it.no))));
   });
 
   const lc = $("links-card");
@@ -211,7 +211,7 @@ function render(rep, codeDrafts = new Map()) {
   }
 }
 
-function codeRetryRow(itemNo, draft) {
+function codeRetryRow({ no: itemNo, name_invoice: name }, draft) {
   const row = document.createElement("tr");
   row.className = "code-retry-row";
   row.innerHTML =
@@ -220,6 +220,7 @@ function codeRetryRow(itemNo, draft) {
     "<input type='text' name='code' inputmode='numeric' pattern='[0-9]{1,20}' " +
     "maxlength='20' autocomplete='off' placeholder='Например, 94688' required>" +
     "<button class='btn-copy-links' type='submit'>Повторить поиск</button>" +
+    "<button class='btn-copy-links btn-site-search' type='button'>Искать на сайте</button>" +
     "<span class='code-retry-message' role='status'></span>" +
     "</form></td>";
   const form = row.querySelector("form");
@@ -228,6 +229,12 @@ function codeRetryRow(itemNo, draft) {
   form.querySelector("label").htmlFor = input.id;
   form.dataset.itemNo = itemNo;
   input.value = draft || "";
+  const search = form.querySelector(".btn-site-search");
+  const term = (name || "").trim();
+  search.hidden = !term;
+  search.addEventListener("click", () => {
+    openLink("https://www.virage24.ru/search?term=" + encodeURIComponent(term));
+  });
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     retryByCode(itemNo, form);
@@ -238,8 +245,8 @@ function codeRetryRow(itemNo, draft) {
 async function retryByCode(itemNo, form) {
   const jobId = activeJobId;
   const message = form.querySelector(".code-retry-message");
-  const submit = form.querySelector("button");
-  const buttons = $("items-table").querySelectorAll(".code-retry-form button");
+  const submit = form.querySelector("button[type=submit]");
+  const buttons = $("items-table").querySelectorAll(".code-retry-form button[type=submit]");
   if (!jobId || submit.disabled) return;
   buttons.forEach((button) => { button.disabled = true; });
   message.textContent = "Ищем по коду…";
@@ -298,8 +305,13 @@ function esc(s) {
 
 function openLink(url) {
   if (!url) return;
-  if (inMax() && window.WebApp.openLink) window.WebApp.openLink(url);
-  else window.open(url, "_blank");
+  // Скрипт MAX создаёт WebApp даже в обычной вкладке без связи с мессенджером.
+  const bridge = window.WebApp;
+  if (bridge?.openLink && (window.self !== window.top || window.WebViewHandler || bridge.initData || bridge.platform)) {
+    bridge.openLink(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 $("btn-close").addEventListener("click", () => {

@@ -47,9 +47,17 @@ a { color:var(--accent); text-decoration:none; }
 .code-retry-form input { width:132px; max-width:100%; min-width:0; padding:6px 8px; border:1px solid var(--muted);
   border-radius:8px; background:var(--card); color:var(--text); font:inherit; }
 .code-retry-form button { min-height:32px; }
+.code-retry-form .btn-site-search { color:var(--accent); border-color:currentColor; }
 .code-retry-form button:disabled { opacity:.5; cursor:default; }
 .code-retry-message { width:100%; color:var(--muted); }
 .code-retry-message:empty { display:none; }
+
+@media (max-width: 580px) {
+  .code-retry-form { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); }
+  .code-retry-form input { width:100%; }
+  .code-retry-form button { min-height:38px; }
+  .code-retry-message { grid-column:1 / -1; }
+}
 
 @media (max-width: 720px) {
   #items-table, #items-table tbody { display:block; }
