@@ -10,7 +10,7 @@ from invoice_parser import parse_invoice
 from site_checker import check_items
 from report import build_report, build_xlsx
 
-SYSTEM_PROMPT = """\
+SYSTEM_PROMPT = """\\
 Ты — агент по сверке счетов с сайтом virage24.ru («Вираж», регион: Красноярск).
 Пользователь прислал счёт. Твоя задача — подготовить данные для таблицы
 сравнения цен с сайтом www.virage24.ru (Красноярск).
