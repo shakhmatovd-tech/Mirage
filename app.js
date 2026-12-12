@@ -9,7 +9,6 @@ const onGitHubPages = location.hostname.endsWith(".github.io");
 const API = qsApi || localStorage.getItem("api_base") || (onGitHubPages ? "" : location.origin);
 const $ = (id) => document.getElementById(id);
 let token = null;
-let lastResult = null;
 
 /* ---------- MAX Bridge ---------- */
 function inMax() { return typeof window.WebApp !== "undefined"; }
@@ -57,14 +56,30 @@ function rub(v) {
 
 /* ---------- Загрузка и сверка ---------- */
 let pickedFile = null;
-$("file").addEventListener("change", (e) => {
-  pickedFile = e.target.files[0] || null;
-  if (pickedFile) {
-    $("dropzone-text").textContent = pickedFile.name;
-    $("file-info").hidden = false;
-    $("file-info").textContent = Math.round(pickedFile.size / 1024) + " КБ";
-    $("btn-go").disabled = false;
-  }
+const fileInput = $("file");
+const dropzoneText = $("dropzone-text");
+const defaultDropzoneText = dropzoneText.textContent;
+const fileInfo = $("file-info");
+
+function setPickedFile(file) {
+  pickedFile = file;
+  dropzoneText.textContent = file ? file.name : defaultDropzoneText;
+  fileInfo.hidden = !file;
+  fileInfo.textContent = file ? Math.round(file.size / 1024) + " КБ" : "";
+  $("btn-go").disabled = !file;
+}
+
+fileInput.addEventListener("change", () => {
+  setPickedFile(fileInput.files[0] || null);
+});
+
+document.querySelectorAll("[data-new-invoice]").forEach((button) => {
+  button.addEventListener("click", () => {
+    fileInput.value = "";
+    setPickedFile(null);
+    show("screen-upload");
+    window.scrollTo(0, 0);
+  });
 });
 
 $("btn-go").addEventListener("click", async () => {
@@ -104,7 +119,6 @@ $("btn-go").addEventListener("click", async () => {
         $("progress-text").textContent = st.progress;
     }
     if (!report) throw new Error("Сверка не завершилась — попробуйте позже");
-    lastResult = report;
     render(report);
     show("screen-report");
   } catch (err) {
@@ -173,8 +187,9 @@ function render(rep) {
       : "");
 
   const bx = $("btn-xlsx");
+  bx.hidden = !rep.xlsx_url;
+  bx.onclick = null;
   if (rep.xlsx_url) {
-    bx.hidden = false;
     bx.onclick = () => {
       const url = (API || location.origin) + rep.xlsx_url;
       if (inMax() && window.WebApp.downloadFile)
