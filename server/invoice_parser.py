@@ -41,7 +41,7 @@ def invoice_meta(path) -> dict:
         m = re.search(r"(?:сч[её]т|счет)\D{0,30}?№\s*([A-Za-zА-Яа-я0-9\-\/_.]+)",
                       blob, re.I | re.S)
         if m: number = m.group(1).strip(" .,;:")
-        m2 = re.search(r"НДС\s*(\d{1,2}(?:[.,]\d)?)\s*%", blob, re.I)
+        m2 = re.search(r"\bНДС\s*[:(]?\s*(\d{1,2}(?:[.,]\d)?)\s*%", blob, re.I)
         if m2:
             vat = f"НДС {m2.group(1).replace(',', '.')}%"
         elif re.search(r"без\s*НДС", blob, re.I):
@@ -88,35 +88,67 @@ def _parse_excel(path: Path) -> List[dict]:
     return items
 
 
+def _pdf_header_field(cell: str | None) -> str | None:
+    label = " ".join((cell or "").lower().split()).rstrip(".")
+    if label.startswith(("наименован", "товар", "номенклатур")):
+        return "name"
+    if label in ("артикул", "арт"):
+        return "article"
+    if label in ("количество", "кол-во", "кол"):
+        return "qty"
+    if label in ("ед", "ед. изм", "единица измерения"):
+        return "unit"
+    if label in ("цена", "цена за единицу"):
+        return "price"
+    if label in ("сумма", "стоимость"):
+        return "sum"
+    return None
+
+
 def _parse_pdf(path: Path) -> List[dict]:
-    import pdfplumber, re
+    import pdfplumber
+
     items = []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
-            for tbl in page.extract_tables():
-                for row in tbl:
-                    if not row: continue
-                    joined = " | ".join(filter(None, [str(c) if c else "" for c in row]))
-                    m = re.search(
-                        r"([0-9]+(?:[.,][0-9]+)?)\s*\|\s*(\S.*?)\s*\|.*?"
-                        r"([0-9]+(?:[.,][0-9]+)?)\s*\|\s*([0-9]+(?:[.,][0-9]+)?)\s*$",
-                        joined)
-                    # TODO: подогнать регулярку под реальные счета 1С (колонки, перенос строк)
-                    if m and not any(w in joined.lower() for w in ("итого", "всего")):
-                        items.append(_make_item(m.group(2), _article_from(joined),
-                                                _num(m.group(1)), None, None, _num(m.group(4))))
+            for table in page.extract_tables():
+                columns = {}
+                for row in table:
+                    labels = [_pdf_header_field(cell) for cell in row]
+                    if "name" in labels and "price" in labels and "sum" in labels:
+                        columns = {field: index for index, field in enumerate(labels)
+                                   if field and labels.count(field) == 1}
+                        if not {"name", "price", "sum"} <= columns.keys():
+                            columns = {}
+                            continue
+                        # В 1С заголовок «Количество» может объединять число и единицу.
+                        unit_column = columns.get("qty", -2) + 1
+                        if "unit" not in columns and 0 <= unit_column < len(row):
+                            if row[unit_column] is None:
+                                columns["unit"] = unit_column
+                        continue
+                    if not columns:
+                        continue
+
+                    cells = dict(enumerate(row))
+                    name = " ".join((cells.get(columns["name"]) or "").split())
+                    if not name or re.match(r"^(?:итого|всего)\b", name, re.I):
+                        continue
+                    price = cells.get(columns["price"])
+                    total = cells.get(columns["sum"])
+                    if _num(price) is None and _num(total) is None:
+                        continue
+                    items.append(_make_item(
+                        name, cells.get(columns.get("article")),
+                        cells.get(columns.get("qty")), cells.get(columns.get("unit")),
+                        price, total,
+                    ))
     return items
-
-
-def _article_from(joined: str):
-    import re
-    m = re.search(r"(?:арт\.?:?\s*)?([A-ZА-Я0-9][0-9A-ZА-Я-]{3,})", joined)
-    return m.group(1) if m else None
 
 
 def _num(s):
     try:
-        return float(str(s).replace(" ", "").replace(",", "."))
+        return float("".join(str(s).split()).replace(",", "."))
     except Exception:
         return None
 
