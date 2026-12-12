@@ -66,7 +66,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         if site:
             site_unit = (site.get("unit") or "").strip().lower()
             if site_unit == "шт" and inv_unit in _PACK_UNITS:
-                warnings.append(f"единицы различаются: в счёте «{it.get('unit')}",
+                warnings.append(f"единицы различаются: в счёте «{it.get('unit')}», "
                                 f"на сайте «{site_unit}» — перепроверьте пересчёт")
 
         price_inv, base_price = it.get("price"), (site or {}).get("price")
