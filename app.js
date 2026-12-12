@@ -127,7 +127,10 @@ function render(rep) {
     "<div class='badges'>" +
     "<span class='b-ok'>✅ совпало / дешевле: " + (s.ok) + "</span>" +
     "<span class='b-bad'>❌ дороже: " + (s.over) + "</span>" +
-    "<span class='b-mid'>не найдено: " + (s.not_found) + "</span></div>" +
+    "<span class='b-mid'>не найдено: " + s.not_found + "</span>" +
+    (s.ambiguous > 0 ? "<span class='b-mid'>нужно уточнить: " + s.ambiguous + "</span>" : "") +
+    (s.unverified > 0 ? "<span class='b-mid'>не подтверждено: " + s.unverified + "</span>" : "") +
+    "</div>" +
     (s.overpay_total > 0 ? "<p class='bad'>Переплата по ❌: <b>" + rub(s.overpay_total) + "</b></p>" : "") +
     (s.under_total > 0 ? "<p class='good'>Счёт дешевле сайта на: <b>" + rub(s.under_total) + "</b></p>" : "");
 
@@ -156,7 +159,9 @@ function render(rep) {
     (it.url
       ? "<a data-url='" + esc(it.url) + "'>карточка на сайте</a>" +
         (it.found_by_name ? " <i>(по названию, не по артикулу)</i>" : "")
-      : "<i>позиция не найдена</i>") + "</p>"
+      : "<i>" + (it.ambiguous_match ? "несколько вариантов, см. примечания" :
+          it.match_incomplete ? "характеристики или единица продажи не подтверждены" :
+          "позиция не найдена") + "</i>") + "</p>"
   ).join("");
   lc.querySelectorAll("a[data-url]").forEach((a) =>
     a.addEventListener("click", () => openLink(a.dataset.url)));

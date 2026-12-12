@@ -4,7 +4,8 @@
 JSON-API поиска и страницы товаров), а не модель. Сниппеты, кеш поисковых
 систем и сохранённые копии страниц не используются вообще.
 """
-import re, time, threading, urllib.parse
+import json, re, time, threading, urllib.parse
+from decimal import Decimal
 import requests
 from bs4 import BeautifulSoup
 
@@ -17,6 +18,7 @@ REGION_KEYWORD = "Красноярск"
 UA = "Mozilla/5.0 (compatible; invoice-checker-bot; +contact via MAX bot)"
 
 _cache: dict = {}
+_standard_cache: dict = {}
 _lock = threading.Lock()
 _last_req = [0.0]
 DELAY = 0.8          # пауза между запросами к сайту
@@ -92,13 +94,13 @@ def _price_tiers(prices):
     return tiers
 
 
-def _stock_text(rem) -> str | None:
+def _stock_text(rem, unit="шт") -> str | None:
     if not rem or rem.get("sum") is None:
         return None
     total, stores = rem.get("sum"), rem.get("count")
     if stores and int(stores) > 1:
-        return f"В наличии: {total} шт (в {int(stores)} магазинах)"
-    return f"В наличии: {total} шт"
+        return f"В наличии: {total} {unit} (в {int(stores)} магазинах)"
+    return f"В наличии: {total} {unit}"
 
 
 def _variants(article: str):
@@ -118,7 +120,7 @@ def _make_candidate(it: dict) -> dict | None:
     if not tiers:
         return None
     rem = it.get("remainder") or {}
-    measure = it.get("measure") or {}
+    unit = (it.get("measure") or {}).get("symbol_rus")
     return {
         "url": PRODUCT_URL.format(slug=it.get("slug") or ""),
         "title": (it.get("title") or "")[:200],
@@ -129,9 +131,98 @@ def _make_candidate(it: dict) -> dict | None:
             {"from": f, "price": p, "base": tiers[0][1]} for f, p in tiers if f > 1
         ],
         "stock": rem.get("sum"),
-        "stock_text": _stock_text(rem),
-        "unit": measure.get("symbol_rus"),
+        "stock_text": _stock_text(rem, unit or "шт"),
+        "unit": unit,
     }
+
+
+_CABLE_MARK = re.compile(r"\b(?:шввп|ввг|пвс|пугвв?|аввг|кгнг|сип)[\w()\-]*", re.I)
+_CABLE_SIZE = re.compile(r"(?<!\w)(\d+)\s*[*xх×]\s*(\d+(?:[,.]\d+)?)(?![\d.,])", re.I)
+_CABLE_STANDARD = re.compile(r"\bгост\s+(\d+(?:[.\-–‑]\d+)+)", re.I)
+_CABLE_LENGTH = re.compile(r"/\s*(\d+(?:[,.]\d+)?)\s*/|(?<![\d.,])(\d+(?:[,.]\d+)?)\s*м(?!\w)", re.I)
+_METER_UNITS = {"м", "метр", "метра", "метров", "погм", "мп", "мпог"}
+_COIL_UNITS = {"шт", "штука", "штук", "бухта", "бухт", "рулон", "рул"}
+
+
+def _cable_description(name):
+    name = name.lower().replace("ё", "е")
+    mark = _CABLE_MARK.search(name)
+    sizes = tuple((int(cores), Decimal(section.replace(",", ".")))
+                  for cores, section in _CABLE_SIZE.findall(name))
+    if not mark or not sizes:
+        return None
+
+    standard = _CABLE_STANDARD.search(name)
+    length = _CABLE_LENGTH.search(name)
+    qualifiers = name[:mark.start()] + " " + name[mark.end():]
+    for pattern in (_CABLE_SIZE, _CABLE_STANDARD, _CABLE_LENGTH):
+        qualifiers = pattern.sub(" ", qualifiers)
+    qualifiers = set(re.findall(r"\w+", qualifiers)) - {
+        "провод", "кабель", "гост", "бухта", "рулон", "м", "мм", "мм²",
+    }
+    return {
+        "mark": re.sub(r"[^\w]", "", mark[0]),
+        "sizes": sizes,
+        "standard": _standard_id(standard[0]) if standard else None,
+        "length": Decimal((length[1] or length[2]).replace(",", ".")) if length else None,
+        "qualifiers": qualifiers,
+    }
+
+
+def _standard_id(value):
+    standard = _CABLE_STANDARD.search(value or "")
+    return re.sub(r"[–‑]", "-", standard[1]) if standard else None
+
+
+def _unit_key(value):
+    return re.sub(r"[\s.]+", "", (value or "").lower())
+
+
+def _product_standard(url):
+    with _lock:
+        cached = _standard_cache.get(url)
+        if cached and time.time() - cached[0] < CACHE_TTL:
+            return cached[1]
+    _sleep_throttle()
+    page = get_product_page(url)
+    standard = _standard_id((page or {}).get("standard"))
+    if standard:
+        with _lock:
+            _standard_cache[url] = (time.time(), standard)
+    return standard
+
+
+def _match_cable(cable, unit, candidates):
+    matches = []
+    incomplete = False
+    invoice_unit = _unit_key(unit)
+    for candidate in candidates:
+        product = _cable_description(candidate["title"])
+        if not product or (product["mark"], product["sizes"]) != (cable["mark"], cable["sizes"]):
+            continue
+        if not cable["qualifiers"] <= product["qualifiers"]:
+            continue
+
+        site_unit = _unit_key(candidate.get("unit"))
+        if invoice_unit in _METER_UNITS:
+            if site_unit not in _METER_UNITS:
+                continue
+        elif invoice_unit in _COIL_UNITS and cable["length"] is not None:
+            if site_unit not in _COIL_UNITS or product["length"] != cable["length"]:
+                continue
+        else:
+            incomplete = True
+            continue
+
+        if cable["standard"]:
+            standard = product["standard"] or _product_standard(candidate["url"])
+            if not standard:
+                incomplete = True
+                continue
+            if standard != cable["standard"]:
+                continue
+        matches.append(candidate)
+    return matches, incomplete
 
 
 def search_product(article: str, name: str = None):
@@ -153,15 +244,27 @@ def search_product(article: str, name: str = None):
             _cache[key] = (time.time(), result)
         return result
     queries = _variants(article) if article else []
-    if not queries and name: queries = [name]
+    if name and name not in queries:
+        queries.append(name)
+    cable = _cable_description(name or "")
     for q in queries:
         _sleep_throttle()
         data = _search_api(q)
         if data is None: continue
         result["site_ok"] = True
-        for it in (data or {}).get("data") or []:
-            cand = _make_candidate(it)
-            if cand: result["candidates"].append(cand)
+        products = list(data.get("data") or [])
+        if cable and q == name:
+            for page in range(2, (data.get("last_page") or 1) + 1):
+                _sleep_throttle()
+                next_data = _search_api(q, page=page)
+                if next_data is None:
+                    result["incomplete"] = True
+                    break
+                products.extend(next_data.get("data") or [])
+        for product in products:
+            candidate = _make_candidate(product)
+            if candidate:
+                result["candidates"].append(candidate)
         if result["candidates"]:
             result["found"] = True
             result["query_used"] = q
@@ -169,6 +272,36 @@ def search_product(article: str, name: str = None):
     with _lock:
         _cache[key] = (time.time(), result)
     return result
+
+
+def _nuxt_product_standard(soup, slug):
+    script = soup.find("script", id="__NUXT_DATA__")
+    if not script or not script.string:
+        return None
+    try:
+        data = json.loads(script.string)
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+
+    def dereference(index):
+        if type(index) is int and 0 <= index < len(data):
+            return data[index]
+        return None
+
+    for product in data:
+        if not isinstance(product, dict) or dereference(product.get("slug")) != slug:
+            continue
+        properties = dereference(product.get("properties"))
+        if not isinstance(properties, list):
+            continue
+        for ref in properties:
+            prop = dereference(ref)
+            if isinstance(prop, dict) and dereference(prop.get("name")) == "Стандарт":
+                value = dereference(prop.get("value"))
+                return value if isinstance(value, str) else None
+    return None
 
 
 def get_product_page(url: str):
@@ -182,9 +315,19 @@ def get_product_page(url: str):
     if html is None: return None
     soup = BeautifulSoup(html, "lxml")
     title = soup.select_one("h1")
+    standard_label = soup.find("span", string="Стандарт")
+    standard = None
+    if standard_label:
+        cells = standard_label.parent.find_all("span", recursive=False)
+        if len(cells) >= 3:
+            standard = cells[-1].get_text(" ", strip=True)
+    if not standard:
+        slug = urllib.parse.urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+        standard = _nuxt_product_standard(soup, slug)
     return {
         "url": url,
         "title": title.get_text(strip=True) if title else None,
+        "standard": standard,
     }
 
 
@@ -193,7 +336,18 @@ def check_items(items, progress=None):
     for i, it in enumerate(items):
         if progress and i % 10 == 0:
             progress(f"Позиция {i + 1} из {len(items)}…")
-        res = search_product(it.get("article") or "", it["name"])
+        article = it.get("article") or ""
+        name = it["name"]
+        res = search_product(article, name)
+        cable = _cable_description(name)
+        if cable:
+            # Правила единиц зависят от строки счёта, поэтому не меняем общий кеш поиска.
+            matches, incomplete = _match_cable(cable, it.get("unit"), res["candidates"])
+            if article and not matches and res["query_used"] != name:
+                res = search_product("", name)
+                matches, incomplete = _match_cable(cable, it.get("unit"), res["candidates"])
+            res = {**res, "cable_matches": matches,
+                   "match_incomplete": incomplete or res.get("incomplete", False)}
         it = dict(it)
         it["search"] = res
         checked.append(it)

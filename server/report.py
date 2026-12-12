@@ -18,10 +18,12 @@ SCHEMA = {
     "invoice": {"number": "str|null", "items": "int", "vat_note": "str|null"},
     "checked_at": "str", "region": "str",
     "summary": {"ok": "int", "over": "int", "not_found": "int",
+                "ambiguous": "int", "unverified": "int",
                 "overpay_total": "float", "under_total": "float"},
     "items": [{"no": "int", "flag": "str", "name_invoice": "str",
                "article": "str|null", "name_site": "str|null", "url": "str|null",
-               "found_by_name": "bool", "base_price_for_reference": "float|null",
+               "found_by_name": "bool", "ambiguous_match": "bool", "match_incomplete": "bool",
+               "base_price_for_reference": "float|null",
                "price_invoice": "float|null",
                "price_site": "float|null", "diff": "float|null",
                "diff_pct": "float|null", "diff_text": "str|null",
@@ -55,7 +57,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
     meta = meta or {}
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
     items, notes = [], []
-    s_ok = s_over = s_nf = 0
+    s_ok = s_over = s_nf = s_ambiguous = s_unverified = 0
     overpay_total = under_total = 0.0
     for i, it in enumerate(checked, 1):
         site = _pick_candidate(it)
@@ -82,7 +84,16 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             diff = round(price_inv - price_site, 2)
             diff_pct = round(diff / price_site * 100, 1)
         if site is None:
-            flag, status = "", "позиция не найдена на сайте"; s_nf += 1
+            flag = ""
+            if it.get("ambiguous_match"):
+                s_ambiguous += 1
+                status = "несколько подходящих товаров — нужно уточнить позицию"
+            elif it.get("search", {}).get("match_incomplete"):
+                s_unverified += 1
+                status = "не удалось подтвердить характеристики или единицу продажи"
+            else:
+                s_nf += 1
+                status = "позиция не найдена на сайте"
         else:
             overpay = round((price_inv - price_site) * (it.get("qty") or 0), 2) \
                       if price_inv is not None else 0
@@ -105,6 +116,8 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "no": i, "flag": flag, "name_invoice": it["name"],
             "article": it.get("article"), "name_site": (site or {}).get("title"),
             "url": (site or {}).get("url"), "found_by_name": it.get("found_by_name", False),
+            "ambiguous_match": bool(it.get("ambiguous_match")),
+            "match_incomplete": bool(it.get("search", {}).get("match_incomplete")),
             "base_price_for_reference": base_price,
             "price_invoice": price_inv, "price_site": price_site,
             "diff": diff, "diff_pct": diff_pct, "diff_text": diff_text,
@@ -112,15 +125,20 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         })
         if site and site.get("stock") is not None and it.get("qty") is not None:
             try:
-                if int(site["stock"]) < it["qty"]:
-                    notes.append(f"Позиция {i}: остаток {site['stock']} шт меньше "
+                if float(site["stock"]) < it["qty"]:
+                    unit = site.get("unit") or "шт"
+                    notes.append(f"Позиция {i}: остаток {site['stock']} {unit} меньше "
                                  f"количества в счёте — перепроверьте наличие")
             except (TypeError, ValueError):
                 pass
         if it.get("ambiguous_match"):
-            notes.append(f"Позиция {i}: на сайте несколько товаров с артикулом "
-                         f"{it.get('article') or '—'} — сверка по первому совпадению, "
-                         f"уточните позицию")
+            candidates = "; ".join(
+                f"{candidate['title']} (код {candidate['code']})"
+                if candidate.get("code") else candidate["title"]
+                for candidate in it["ambiguous_match"]
+            )
+            notes.append(f"Позиция {i}: найдено несколько подходящих товаров. "
+                         f"Уточните вариант. Найдены: {candidates}")
     if not any("сайт" in n for n in notes) and checked and \
             all(it.get("search", {}).get("site_ok") is False for it in checked):
         notes.append("Сайт был недоступен — цены не проверены, отчёт неполный")
@@ -130,6 +148,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         "checked_at": now.strftime("%d.%m.%Y %H:%M (Красноярск)"),
         "region": "Красноярск (www.virage24.ru)",
         "summary": {"ok": s_ok, "over": s_over, "not_found": s_nf,
+                    "ambiguous": s_ambiguous, "unverified": s_unverified,
                     "overpay_total": round(overpay_total, 2),
                     "under_total": round(under_total, 2)},
         "items": items, "notes": notes,
@@ -137,29 +156,35 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
 
 
 def _pick_candidate(it: dict):
-    """Выбор кандидата: точное совпадение артикула, иначе — по названию.
+    """Точный артикул имеет приоритет. Неоднозначные позиции не сверяются."""
+    search = it.get("search") or {}
+    if search.get("match_incomplete"):
+        return None
+    cable_matches = search.get("cable_matches")
+    candidates = cable_matches if cable_matches is not None else (search.get("candidates") or [])
+    # При постраничном поиске одна карточка может попасть в выдачу повторно.
+    candidates = list({candidate["url"]: candidate for candidate in candidates}.values())
+    article = _norm_art(it.get("article"))
+    exact = [candidate for candidate in candidates
+             if article and _norm_art(candidate.get("article")) == article]
+    if len(exact) > 1:
+        it["ambiguous_match"] = exact
+        return None
+    if exact:
+        return exact[0]
 
-    Совпадение артикула проверяется по полю article из ответа сайта (как на
-    карточке), нормализация: регистр, пробелы, дефисы, точки, слэши.
-    Несколько совпадений по артикулу — неоднозначность (ambiguous_match),
-    выбор первого совпадения + примечание в отчёте.
-    """
-    res = it.get("search") or {}
-    cands = res.get("candidates") or []
-    art = _norm_art(it.get("article") or "")
-    if art:
-        art_matches = [c for c in cands if _norm_art(c.get("article")) == art]
-        if len(art_matches) > 1:
-            it["ambiguous_match"] = True
-        if art_matches:
-            return art_matches[0]
-    for c in cands:
-        # грубое совпадение по названию — TODO: заменить на LLM-сопоставление
-        c_title = (c.get("title") or "").lower()
-        words = [w for w in re.split(r"[\s,.]+", it["name"].lower()) if len(w) > 3]
-        if words and sum(w in c_title for w in words) / len(words) > 0.7:
-            it["found_by_name"] = True
-            return c
+    matches = cable_matches
+    if matches is None:
+        words = [word for word in re.split(r"[\s,.]+", it["name"].lower()) if len(word) > 3]
+        matches = [candidate for candidate in candidates if words and
+                   sum(word in (candidate.get("title") or "").lower() for word in words) / len(words) > 0.7]
+    else:
+        matches = candidates
+    if len(matches) > 1:
+        it["ambiguous_match"] = matches
+    elif matches:
+        it["found_by_name"] = True
+        return matches[0]
     return None
 
 
