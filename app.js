@@ -168,16 +168,25 @@ function render(rep) {
   });
 
   const lc = $("links-card");
-  lc.innerHTML = "<h2>Позиции со ссылками</h2>" + rep.items.map((it) =>
-    "<p>" + it.no + ") " + esc(it.name_invoice) + " — " +
-    (it.url
-      ? "<a data-url='" + esc(it.url) + "'>карточка на сайте</a>"
-      : "<i>" + (it.ambiguous_match ? "несколько вариантов, см. примечания" :
-          it.match_incomplete ? "характеристики или единица продажи не подтверждены" :
-          "позиция не найдена") + "</i>") + "</p>"
-  ).join("");
+  const links = rep.items.map((it) => ({
+    label: it.no + ") " + it.name_invoice,
+    url: it.url,
+    detail: it.url || (it.ambiguous_match ? "несколько вариантов, см. примечания" :
+      it.match_incomplete ? "характеристики или единица продажи не подтверждены" :
+      "позиция не найдена"),
+  }));
+  lc.innerHTML = "<div class='links-heading'><h2>Позиции со ссылками</h2>" +
+    "<button type='button' class='btn-copy-links'>Скопировать</button></div>" +
+    links.map((link) => "<p>" + esc(link.label) + " — " + (link.url
+      ? "<a data-url='" + esc(link.url) + "'>карточка на сайте</a>"
+      : "<i>" + esc(link.detail) + "</i>") + "</p>").join("");
   lc.querySelectorAll("a[data-url]").forEach((a) =>
     a.addEventListener("click", () => openLink(a.dataset.url)));
+  lc.querySelector(".btn-copy-links").addEventListener("click", async () => {
+    const text = links.map((link) => link.label + " — " + link.detail).join("\n");
+    const copied = await copyText(text);
+    toast(copied ? "Позиции и ссылки скопированы" : "Не удалось скопировать позиции");
+  });
 
   $("notes-card").innerHTML = "<h2>Примечания</h2>" +
     rep.notes.map((n) => "<p>• " + esc(n) + "</p>").join("") +
@@ -195,6 +204,28 @@ function render(rep) {
         window.WebApp.downloadFile(url, "svodka_" + Date.now() + ".xlsx");
       else window.open(url, "_blank");
     };
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // В некоторых WebView Clipboard API недоступен.
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.readOnly = true;
+    textarea.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+    }
   }
 }
 
