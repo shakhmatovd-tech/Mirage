@@ -171,8 +171,7 @@ function render(rep) {
   lc.innerHTML = "<h2>Позиции со ссылками</h2>" + rep.items.map((it) =>
     "<p>" + it.no + ") " + esc(it.name_invoice) + " — " +
     (it.url
-      ? "<a data-url='" + esc(it.url) + "'>карточка на сайте</a>" +
-        (it.found_by_name ? " <i>(по названию, не по артикулу)</i>" : "")
+      ? "<a data-url='" + esc(it.url) + "'>карточка на сайте</a>"
       : "<i>" + (it.ambiguous_match ? "несколько вариантов, см. примечания" :
           it.match_incomplete ? "характеристики или единица продажи не подтверждены" :
           "позиция не найдена") + "</i>") + "</p>"
