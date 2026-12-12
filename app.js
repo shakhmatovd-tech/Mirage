@@ -1,0 +1,190 @@
+/* Сверка счетов — мини-приложение MAX. Без сборщиков: чистый JS. */
+"use strict";
+
+const API = ""; // тот же origin, что и хостинг мини-приложения (проксируется бэкендом)
+const $ = (id) => document.getElementById(id);
+let token = null;
+let lastResult = null;
+
+/* ---------- MAX Bridge ---------- */
+function inMax() { return typeof window.WebApp !== "undefined"; }
+
+function initMax() {
+  if (!inMax()) {
+    document.querySelector(".sub").textContent += " · тестовый режим (вне MAX)";
+    return;
+  }
+  try { window.WebApp.ready(); } catch (e) {}
+  const vp = window.WebApp.getViewport ? window.WebApp.getViewport() : null;
+  if (vp && vp.height) document.body.style.height = vp.height + "px";
+  const theme = window.WebApp.getTheme ? window.WebApp.getTheme() : "light";
+  document.documentElement.dataset.theme = theme;
+  if (window.WebApp.on) {
+    window.WebApp.on("themeChanged", (t) => { document.documentElement.dataset.theme = t; });
+  }
+}
+
+async function auth() {
+  const initData = inMax() ? (window.WebApp.initData || "") : "";
+  const r = await fetch(API + "/api/auth", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ init_data: initData }),
+  });
+  if (!r.ok) throw new Error("Не удалось авторизоваться (" + r.status + ")");
+  token = (await r.json()).token;
+  sessionStorage.setItem("max_token", token);
+}
+
+/* ---------- UI helpers ---------- */
+function show(id) {
+  ["screen-upload", "screen-progress", "screen-report"].forEach(
+    (s) => { $(s).hidden = s !== id; }
+  );
+}
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.hidden = false;
+  setTimeout(() => { t.hidden = true; }, 4000);
+}
+function rub(v) {
+  return v == null ? "—" : v.toLocaleString("ru-RU", { minimumFractionDigits: 2 }) + " ₽";
+}
+
+/* ---------- Загрузка и сверка ---------- */
+let pickedFile = null;
+$("file").addEventListener("change", (e) => {
+  pickedFile = e.target.files[0] || null;
+  if (pickedFile) {
+    $("dropzone-text").textContent = pickedFile.name;
+    $("file-info").hidden = false;
+    $("file-info").textContent = Math.round(pickedFile.size / 1024) + " КБ";
+    $("btn-go").disabled = false;
+  }
+});
+
+$("btn-go").addEventListener("click", async () => {
+  if (!pickedFile) return;
+  try {
+    show("screen-progress");
+    $("progress-text").textContent = "Авторизация…";
+    if (!token) await auth();
+
+    const fd = new FormData();
+    fd.append("file", pickedFile);
+    $("progress-text").textContent = "Загружаем счёт…";
+    const r = await fetch(API + "/api/reconcile", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token },
+      body: fd,
+    });
+    if (!r.ok) throw new Error("Сервер вернул ошибку " + r.status);
+    const job = await r.json();
+
+    /* Опрос статуса: сверка с сайтом занимает время */
+    $("progress-text").textContent = "Сверяем позиции с сайтом…";
+    let report = null;
+    for (let i = 0; i < 240; i++) {
+      await new Promise((res) => setTimeout(res, 5000));
+      const s = await fetch(API + "/api/status/" + job.id, {
+        headers: { Authorization: "Bearer " + token },
+      });
+      const st = await s.json();
+      if (st.state === "done") { report = st.report; break; }
+      if (st.state === "error") throw new Error(st.error || "Ошибка сверки");
+      if (st.state === "running" && st.progress)
+        $("progress-text").textContent = st.progress;
+    }
+    if (!report) throw new Error("Сверка не завершилась — попробуйте позже");
+    lastResult = report;
+    render(report);
+    show("screen-report");
+  } catch (err) {
+    toast(err.message);
+    show("screen-upload");
+  }
+});
+
+/* ---------- Рендер отчёта ---------- */
+function render(rep) {
+  const h = $("header-card");
+  h.innerHTML =
+    "<h2>Счёт " + (rep.invoice.number || "—") + "</h2>" +
+    "<p>Позиций: <b>" + rep.invoice.items + "</b> · сверка: " + rep.checked_at +
+    "<br>" + rep.region + " · НДС: " + (rep.invoice.vat_note || "уточняется") + "</p>";
+
+  const s = rep.summary;
+  $("summary-card").innerHTML =
+    "<h2>Сводка</h2>" +
+    "<div class='badges'>" +
+    "<span class='b-ok'>✅ совпало / дешевле: " + (s.ok) + "</span>" +
+    "<span class='b-bad'>❌ дороже: " + (s.over) + "</span>" +
+    "<span class='b-mid'>не найдено: " + (s.not_found) + "</span></div>" +
+    (s.overpay_total > 0 ? "<p class='bad'>Переплата по ❌: <b>" + rub(s.overpay_total) + "</b></p>" : "") +
+    (s.under_total > 0 ? "<p class='good'>Счёт дешевле сайта на: <b>" + rub(s.under_total) + "</b></p>" : "");
+
+  const tb = $("items-table").querySelector("tbody");
+  tb.innerHTML = "";
+  rep.items.forEach((it) => {
+    const tr = document.createElement("tr");
+    tr.dataset.url = it.url || "";
+    tr.innerHTML =
+      "<td>" + it.no + "</td>" +
+      "<td>" + (it.flag || "·") + "</td>" +
+      "<td>" + esc(it.name_invoice) + "</td>" +
+      "<td>" + esc(it.article || "—") + "</td>" +
+      "<td>" + rub(it.price_invoice) + "</td>" +
+      "<td>" + rub(it.price_site) + "</td>" +
+      "<td>" + esc(it.diff_text || "—") + "</td>" +
+      "<td>" + esc(it.stock || "—") + "</td>" +
+      "<td>" + esc(it.status) + "</td>";
+    if (it.url) tr.addEventListener("click", () => openLink(it.url));
+    tb.appendChild(tr);
+  });
+
+  const lc = $("links-card");
+  lc.innerHTML = "<h2>Позиции со ссылками</h2>" + rep.items.map((it) =>
+    "<p>" + it.no + ") " + esc(it.name_invoice) + " — " +
+    (it.url
+      ? "<a data-url='" + esc(it.url) + "'>карточка на сайте</a>" +
+        (it.found_by_name ? " <i>(по названию, не по артикулу)</i>" : "")
+      : "<i>позиция не найдена</i>") + "</p>"
+  ).join("");
+  lc.querySelectorAll("a[data-url]").forEach((a) =>
+    a.addEventListener("click", () => openLink(a.dataset.url)));
+
+  $("notes-card").innerHTML = "<h2>Примечания</h2>" +
+    rep.notes.map((n) => "<p>• " + esc(n) + "</p>").join("") +
+    (rep.xlsx_url
+      ? "<p>Полная таблица — в Excel-файле (кнопка ниже).</p>"
+      : "");
+
+  const bx = $("btn-xlsx");
+  if (rep.xlsx_url) {
+    bx.hidden = false;
+    bx.onclick = () => {
+      const url = location.origin + rep.xlsx_url;
+      if (inMax() && window.WebApp.downloadFile)
+        window.WebApp.downloadFile(url, "svodka_" + Date.now() + ".xlsx");
+      else window.open(url, "_blank");
+    };
+  }
+}
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function openLink(url) {
+  if (!url) return;
+  if (inMax() && window.WebApp.openLink) window.WebApp.openLink(url);
+  else window.open(url, "_blank");
+}
+
+$("btn-close").addEventListener("click", () => {
+  if (inMax() && window.WebApp.close) window.WebApp.close();
+  else toast("Закрытие работает только внутри MAX");
+});
+
+initMax();

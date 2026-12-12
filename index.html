@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Сверка счетов — Вираж Красноярск</title>
+<link rel="stylesheet" href="styles.css">
+<script src="https://st.max.ru/js/max-web-app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Сверка счетов с virage24.ru</h1>
+  <p class="sub">Регион: Красноярск (www.virage24.ru)</p>
+</header>
+
+<main id="screen-upload">
+  <section class="card">
+    <p class="lead">Пришлите счёт в PDF или Excel — сверим каждую позицию
+    с актуальной ценой и остатком на сайте «Вираж».</p>
+    <label class="dropzone" id="dropzone">
+      <input type="file" id="file" accept=".pdf,.xlsx,.xls" hidden>
+      <span id="dropzone-text">Выбрать файл счёта</span>
+    </label>
+    <div id="file-info" class="file-info" hidden></div>
+    <button id="btn-go" class="btn-primary" disabled>Сверить</button>
+    <p class="hint">Цены берутся с живых страниц сайта в момент сверки.
+    Счёт на ~50 позиций обрабатывается 1–2 минуты.</p>
+  </section>
+</main>
+
+<main id="screen-progress" hidden>
+  <section class="card">
+    <div class="spinner"></div>
+    <p id="progress-text">Загружаем счёт…</p>
+  </section>
+</main>
+
+<main id="screen-report" hidden>
+  <section class="card" id="header-card"></section>
+  <section class="card" id="summary-card"></section>
+  <section class="card">
+    <h2>Позиции</h2>
+    <table id="items-table">
+      <thead><tr>
+        <th>№</th><th></th><th>В счёте</th><th>Артикул</th>
+        <th>Цена в счёте</th><th>Цена на сайте</th><th>Расхождение</th>
+        <th>Остаток</th><th>Статус</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="hint">Нажмите на строку — откроется карточка товара на сайте.</p>
+  </section>
+  <section class="card" id="links-card"></section>
+  <section class="card" id="notes-card"></section>
+  <button id="btn-xlsx" class="btn-primary" hidden>Скачать полную таблицу (Excel)</button>
+  <button id="btn-close" class="btn-secondary">Закрыть</button>
+</main>
+
+<div id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

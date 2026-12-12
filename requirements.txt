@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pyjwt
+requests
+beautifulsoup4
+lxml
+pdfplumber
+openpyxl
+python-multipart
