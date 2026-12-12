@@ -5,7 +5,8 @@
 // GitHub Pages — статический хостинг, без ?api= запросы пойдут в никуда.
 const qsApi = new URLSearchParams(location.search).get("api");
 if (qsApi) localStorage.setItem("api_base", qsApi);
-const API = qsApi || localStorage.getItem("api_base") || ""; // same-origin по умолчанию
+const onGitHubPages = location.hostname.endsWith(".github.io");
+const API = qsApi || localStorage.getItem("api_base") || (onGitHubPages ? "" : location.origin);
 const $ = (id) => document.getElementById(id);
 let token = null;
 let lastResult = null;
