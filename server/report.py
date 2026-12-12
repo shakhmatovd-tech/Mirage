@@ -9,6 +9,7 @@
 - остаток меньше количества счёта — прямое предупреждение в notes.
 """
 import datetime
+import uuid
 import re
 from pathlib import Path
 from typing import List, Optional
@@ -183,6 +184,6 @@ def build_xlsx(checked: List[dict], out_dir, meta: Optional[dict] = None) -> Pat
             for c in ws[ws.max_row]: c.fill = fill
     for col, w in zip("ABCDEFGHIJ", (7, 5, 40, 14, 40, 12, 12, 18, 14, 34)):
         ws.column_dimensions[col].width = w
-    p = out_dir / f"svodka_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}.xlsx"
+    p = out_dir / f"svodka_{uuid.uuid4().hex}.xlsx"
     wb.save(p)
     return p
