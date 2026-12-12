@@ -1,8 +1,8 @@
 """Бэкенд мини-приложения «Сверка счетов — Вираж Красноярск».
 
 Запуск:
-    pip install -r requirements.txt
-    uvicorn server:app --host 0.0.0.0 --port 8000
+    pip install -r server/requirements.txt
+    uvicorn --app-dir server server:app --host 127.0.0.1 --port 8000
 
 Раздаёт фронтенд (index.html, app.js, styles.css) и API:
   POST /api/auth        — обмен initData на JWT
@@ -12,14 +12,13 @@
 
 Хостинг: только HTTPS (требование MAX), домен <= 1024 символов.
 """
-import os, uuid, hmac, hashlib, json, time, base64, secrets
+import os, uuid, hmac, hashlib, json, time, re, secrets
 from pathlib import Path
-from typing import Optional
+from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 import jwt  # PyJWT
 
 from agent import reconcile_invoice
@@ -42,33 +41,36 @@ UPLOADS: dict = {}       # id -> путь к файлу счёта
 
 
 def _validate_init_data(init_data: str) -> dict:
-    """Проверка подписи initData на бэкенде (обязательна по документации MAX).
-
-    Алгоритм: secret = HMAC_SHA256(key="WebAppData", msg=BOT_TOKEN),
-    затем hash = HMAC_SHA256(key=secret, msg=data_check_string).
-    Сверить с разделом «Валидация данных» на dev.max.ru и при расхождении
-    поправить здесь (TODO при интеграции).
-    """
+    """Проверка URL-кодированных параметров запуска MAX."""
     if not init_data:
-        # Вне MAX (тест в браузере) — разрешаем, но помечаем
         return {"user_id": 0, "guest": True}
-    pairs = dict(p.split("=", 1) for p in init_data.split("&") if "=" in p)
-    received_hash = pairs.pop("hash", "")
-    if not received_hash:
-        raise HTTPException(401, "initData без подписи")
-    data_check = "\n".join(
-        f"{k}={v}" for k, v in sorted(pairs.items())
-    )
-    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-    calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(calc, received_hash):
-        raise HTTPException(401, "Подпись initData не совпала")
-    user_raw = pairs.get("user", "{}")
+    if not BOT_TOKEN:
+        raise HTTPException(503, "Авторизация MAX не настроена")
+
     try:
-        user = json.loads(base64.b64decode(user_raw + "==="))
-    except Exception:
-        user = {}
-    return {"user_id": user.get("id", 0), "guest": False}
+        pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+    except ValueError as exc:
+        raise HTTPException(401, "Некорректные данные запуска MAX") from exc
+    params = dict(pairs)
+    if len(params) != len(pairs):
+        raise HTTPException(401, "Параметры запуска MAX повторяются")
+    received_hash = params.pop("hash", "")
+    if not re.fullmatch(r"[a-f0-9]{64}", received_hash):
+        raise HTTPException(401, "Некорректная подпись initData")
+
+    data_check = "\n".join(f"{key}={value}" for key, value in sorted(params.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calculated_hash = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        raise HTTPException(401, "Подпись initData не совпала")
+
+    try:
+        user_id = json.loads(params["user"])["id"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(401, "Некорректные данные пользователя MAX") from exc
+    if type(user_id) is not int or user_id <= 0:
+        raise HTTPException(401, "Некорректный ID пользователя MAX")
+    return {"user_id": user_id, "guest": False}
 
 
 @app.post("/api/auth")
@@ -94,7 +96,7 @@ def _verify(request: Request):
 @app.post("/api/reconcile")
 async def reconcile(request: Request, file: UploadFile = File(...)):
     _verify(request)
-    name = file.filename or "invoice.pdf"
+    name = Path((file.filename or "invoice.pdf").replace("\\", "/")).name
     if not name.lower().endswith((".pdf", ".xlsx", ".xls")):
         raise HTTPException(400, "Нужен файл PDF или Excel")
     job_id = uuid.uuid4().hex[:12]
@@ -124,12 +126,27 @@ async def status(job_id: str, request: Request):
     return JOBS.get(job_id, {"state": "error", "error": "Задача не найдена"})
 
 
+@app.get("/generated/{fname}")
 @app.get("/files/{fname}")
-async def files(fname: str, request: Request):
-    p = FILES_DIR / fname
-    if not p.exists():
+async def files(fname: str):
+    if not re.fullmatch(r"svodka_[a-f0-9]{32}\.xlsx", fname):
         raise HTTPException(404)
-    return FileResponse(p, filename=fname)
+    path = FILES_DIR / fname
+    if not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, filename=fname)
 
-# Фронтенд: index.html, app.js, styles.css из той же папки
-app.mount("/", StaticFiles(directory=".", html=True), name="static")
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+async def index():
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+@app.api_route("/{asset}", methods=["GET", "HEAD"], include_in_schema=False)
+async def frontend_asset(asset: str):
+    if asset not in {"index.html", "app.js", "styles.css"}:
+        raise HTTPException(404)
+    return FileResponse(FRONTEND_DIR / asset)
