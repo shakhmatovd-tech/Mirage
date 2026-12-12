@@ -61,8 +61,8 @@ SYSTEM_PROMPT = """\
 """
 
 
-def reconcile_invoice(path: Path, progress=None):
-    """Полный пайплайн: счёт -> позиции -> проверка на сайте -> отчёт."""
+def check_invoice(path: Path, progress=None):
+    """Читает счёт и возвращает позиции с результатами поиска."""
     if progress: progress("Читаем счёт…")
     items = parse_invoice(path)
     if not items:
@@ -83,7 +83,17 @@ def reconcile_invoice(path: Path, progress=None):
     # JSON по схеме report.SCHEMA и падать на детерминированный результат
     # при любой ошибке модели.
 
+    return checked, meta
+
+
+def reconcile_invoice(path: Path, progress=None):
+    """Полный пайплайн: счёт -> позиции -> проверка на сайте -> отчёт."""
+    checked, meta = check_invoice(path, progress)
     if progress: progress("Формируем отчёт…")
+    return build_invoice_report(checked, meta)
+
+
+def build_invoice_report(checked, meta):
     report = build_report(checked, meta)
     xlsx_path = build_xlsx(checked, Path("generated"), meta)
     report["xlsx_url"] = "/" + str(xlsx_path)

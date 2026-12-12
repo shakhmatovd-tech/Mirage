@@ -8,20 +8,24 @@
   POST /api/auth        — обмен initData на JWT
   POST /api/reconcile   — приём файла счёта, запуск сверки
   GET  /api/status/{id} — статус сверки и готовый отчёт (JSON)
+  POST /api/reconcile/{id}/items/{no}/retry — уточнение позиции по коду
   GET  /files/{id}.xlsx — полная таблица для скачивания
 
 Хостинг: только HTTPS (требование MAX), домен <= 1024 символов.
 """
 import os, uuid, hmac, hashlib, json, time, re, secrets
 from pathlib import Path
+from threading import Lock, Thread
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 import jwt  # PyJWT
 
-from agent import reconcile_invoice
+from agent import build_invoice_report, check_invoice
+from site_checker import find_product_by_code
 
 BOT_TOKEN = os.environ.get("MAX_BOT_TOKEN", "")
 JWT_SECRET = os.environ.get("JWT_SECRET", secrets.token_hex(32))
@@ -36,8 +40,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-JOBS: dict = {}          # id -> {"state", "progress", "report", "error"}
-UPLOADS: dict = {}       # id -> путь к файлу счёта
+JOBS: dict = {}  # В памяти: публичный статус и данные для повторной сверки строки.
+
+
+class RetryItemRequest(BaseModel):
+    code: str
 
 
 def _validate_init_data(init_data: str) -> dict:
@@ -78,7 +85,8 @@ async def auth(req: Request):
     body = await req.json()
     user = _validate_init_data(body.get("init_data", ""))
     token = jwt.encode(
-        {"sub": str(user["user_id"]), "guest": user["guest"], "iat": int(time.time())},
+        {"sub": str(user["user_id"]), "guest": user["guest"], "iat": int(time.time()),
+         "jti": uuid.uuid4().hex},
         JWT_SECRET, algorithm="HS256")
     return {"token": token}
 
@@ -89,13 +97,14 @@ def _verify(request: Request):
         raise HTTPException(401, "Нет токена")
     try:
         jwt.decode(auth[7:], JWT_SECRET, algorithms=["HS256"])
-    except Exception:
-        raise HTTPException(401, "Токен недействителен")
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(401, "Токен недействителен") from exc
+    return hashlib.sha256(auth[7:].encode()).digest()
 
 
 @app.post("/api/reconcile")
 async def reconcile(request: Request, file: UploadFile = File(...)):
-    _verify(request)
+    owner = _verify(request)
     name = Path((file.filename or "invoice.pdf").replace("\\", "/")).name
     if not name.lower().endswith((".pdf", ".xlsx", ".xls")):
         raise HTTPException(400, "Нужен файл PDF или Excel")
@@ -103,27 +112,62 @@ async def reconcile(request: Request, file: UploadFile = File(...)):
     path = FILES_DIR / f"{job_id}_{name}"
     with open(path, "wb") as f:
         f.write(await file.read())
-    JOBS[job_id] = {"state": "running", "progress": "Счёт принят, разбираем…"}
-    UPLOADS[job_id] = path
-    # Фоновая обработка: сверка с сайтом занимает время
-    import threading
-    threading.Thread(target=_run_job, args=(job_id, path), daemon=True).start()
+    job = {"owner": owner, "lock": Lock(),
+           "status": {"state": "running", "progress": "Счёт принят, разбираем…"}}
+    JOBS[job_id] = job
+    Thread(target=_run_job, args=(job, path), daemon=True).start()
     return {"id": job_id}
 
 
-def _run_job(job_id: str, path: Path):
+def _run_job(job: dict, path: Path):
     try:
-        JOBS[job_id]["progress"] = "Читаем счёт…"
-        report = reconcile_invoice(path, progress=lambda p: JOBS[job_id].__setitem__("progress", p))
-        JOBS[job_id] = {"state": "done", "report": report}
+        job["status"]["progress"] = "Читаем счёт…"
+        checked, meta = check_invoice(path, progress=lambda p: job["status"].__setitem__("progress", p))
+        job["status"]["progress"] = "Формируем отчёт…"
+        report = build_invoice_report(checked, meta)
+        job.update(checked=checked, meta=meta, status={"state": "done", "report": report})
     except Exception as e:  # noqa
-        JOBS[job_id] = {"state": "error", "error": str(e)[:300]}
+        job["status"] = {"state": "error", "error": str(e)[:300]}
 
 
 @app.get("/api/status/{job_id}")
 async def status(job_id: str, request: Request):
     _verify(request)
-    return JOBS.get(job_id, {"state": "error", "error": "Задача не найдена"})
+    job = JOBS.get(job_id)
+    return job["status"] if job else {"state": "error", "error": "Задача не найдена"}
+
+
+@app.post("/api/reconcile/{job_id}/items/{item_no}/retry")
+def retry_item(job_id: str, item_no: int, correction: RetryItemRequest, request: Request):
+    owner = _verify(request)
+    job = JOBS.get(job_id)
+    if not job or not hmac.compare_digest(job["owner"], owner):
+        raise HTTPException(404, "Отчёт недоступен. Загрузите счёт заново.")
+    code = correction.code.strip()
+    if not re.fullmatch(r"[0-9]{1,20}", code):
+        raise HTTPException(400, "Введите числовой код товара с сайта «Виража».")
+
+    with job["lock"]:
+        status = job["status"]
+        if status["state"] != "done":
+            raise HTTPException(409, "Дождитесь завершения сверки.")
+        if not 1 <= item_no <= len(job["checked"]):
+            raise HTTPException(404, "Позиция не найдена в счёте.")
+        index = item_no - 1
+        if status["report"]["items"][index]["url"]:
+            raise HTTPException(409, "Для этой позиции уже найдена карточка.")
+
+        checked = [item.copy() for item in job["checked"]]
+        item = checked[index]
+        try:
+            item["manual_candidate"] = find_product_by_code(code, item)
+        except ConnectionError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        report = build_invoice_report(checked, job["meta"])
+        job.update(checked=checked, status={"state": "done", "report": report})
+    return report
 
 
 @app.get("/generated/{fname}")

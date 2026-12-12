@@ -9,6 +9,7 @@ const onGitHubPages = location.hostname.endsWith(".github.io");
 const API = qsApi || localStorage.getItem("api_base") || (onGitHubPages ? "" : location.origin);
 const $ = (id) => document.getElementById(id);
 let token = null;
+let activeJobId = null;
 
 /* ---------- MAX Bridge ---------- */
 function inMax() { return typeof window.WebApp !== "undefined"; }
@@ -76,6 +77,7 @@ fileInput.addEventListener("change", () => {
 document.querySelectorAll("[data-new-invoice]").forEach((button) => {
   button.addEventListener("click", () => {
     fileInput.value = "";
+    activeJobId = null;
     setPickedFile(null);
     show("screen-upload");
     window.scrollTo(0, 0);
@@ -119,6 +121,7 @@ $("btn-go").addEventListener("click", async () => {
         $("progress-text").textContent = st.progress;
     }
     if (!report) throw new Error("Сверка не завершилась — попробуйте позже");
+    activeJobId = job.id;
     render(report);
     show("screen-report");
   } catch (err) {
@@ -128,7 +131,7 @@ $("btn-go").addEventListener("click", async () => {
 });
 
 /* ---------- Рендер отчёта ---------- */
-function render(rep) {
+function render(rep, codeDrafts = new Map()) {
   const h = $("header-card");
   h.innerHTML =
     "<h2>Счёт " + (rep.invoice.number || "—") + "</h2>" +
@@ -165,6 +168,7 @@ function render(rep) {
       "<td>" + esc(it.status) + "</td>";
     if (it.url) tr.addEventListener("click", () => openLink(it.url));
     tb.appendChild(tr);
+    if (!it.url && activeJobId) tb.appendChild(codeRetryRow(it.no, codeDrafts.get(String(it.no))));
   });
 
   const lc = $("links-card");
@@ -204,6 +208,63 @@ function render(rep) {
         window.WebApp.downloadFile(url, "svodka_" + Date.now() + ".xlsx");
       else window.open(url, "_blank");
     };
+  }
+}
+
+function codeRetryRow(itemNo, draft) {
+  const row = document.createElement("tr");
+  row.className = "code-retry-row";
+  row.innerHTML =
+    "<td colspan='9'><form class='code-retry-form'>" +
+    "<label>Код Виража</label>" +
+    "<input type='text' name='code' inputmode='numeric' pattern='[0-9]{1,20}' " +
+    "maxlength='20' autocomplete='off' placeholder='Например, 94688' required>" +
+    "<button class='btn-copy-links' type='submit'>Повторить поиск</button>" +
+    "<span class='code-retry-message' role='status'></span>" +
+    "</form></td>";
+  const form = row.querySelector("form");
+  const input = form.elements.code;
+  input.id = "virage-code-" + itemNo;
+  form.querySelector("label").htmlFor = input.id;
+  form.dataset.itemNo = itemNo;
+  input.value = draft || "";
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    retryByCode(itemNo, form);
+  });
+  return row;
+}
+
+async function retryByCode(itemNo, form) {
+  const jobId = activeJobId;
+  const message = form.querySelector(".code-retry-message");
+  const submit = form.querySelector("button");
+  const buttons = $("items-table").querySelectorAll(".code-retry-form button");
+  if (!jobId || submit.disabled) return;
+  buttons.forEach((button) => { button.disabled = true; });
+  message.textContent = "Ищем по коду…";
+  try {
+    const response = await fetch(API + "/api/reconcile/" + jobId + "/items/" + itemNo + "/retry", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ code: form.elements.code.value.trim() }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(typeof data.detail === "string" ? data.detail : "Не удалось повторить поиск");
+    }
+    if (activeJobId !== jobId) return;
+
+    const forms = $("items-table").querySelectorAll(".code-retry-form");
+    const drafts = new Map(Array.from(forms, (entry) => [entry.dataset.itemNo, entry.elements.code.value]));
+    const scrollPosition = window.scrollY;
+    render(data, drafts);
+    window.scrollTo(0, scrollPosition);
+    toast("Позиция найдена, отчёт обновлён");
+  } catch (error) {
+    if (activeJobId === jobId) message.textContent = error.message || "Не удалось повторить поиск";
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
   }
 }
 

@@ -105,7 +105,9 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                 underpay = -overpay if price_inv is not None else 0
                 under_total += underpay
                 status = "цена совпала" if diff == 0 else "счёт ниже сайта"
-            if it.get("found_by_name"):
+            if it.get("manual_candidate"):
+                status += f" · найдено по коду «Виража» {site['code']}"
+            elif it.get("found_by_name"):
                 status += " · сопоставлено по названию"
             if selected_from > 1:
                 status += f" · выбран ближайший из {selected_from} подходящих"
@@ -121,7 +123,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "article": it.get("article"), "name_site": (site or {}).get("title"),
             "url": (site or {}).get("url"), "found_by_name": it.get("found_by_name", False),
             "ambiguous_match": False, "selected_from": selected_from,
-            "match_incomplete": bool(it.get("search", {}).get("match_incomplete")),
+            "match_incomplete": bool(site is None and it.get("search", {}).get("match_incomplete")),
             "base_price_for_reference": base_price,
             "price_invoice": price_inv, "price_site": price_site,
             "diff": diff, "diff_pct": diff_pct, "diff_text": diff_text,
@@ -187,6 +189,9 @@ def _closest_candidate(matches, item, article):
 
 def _pick_candidate(it: dict):
     """Название определяет совпадение, артикул уточняет выбор или служит запасным ключом."""
+    manual = it.get("manual_candidate")
+    if manual:
+        return manual
     search = it.get("search") or {}
     if search.get("match_incomplete"):
         return None

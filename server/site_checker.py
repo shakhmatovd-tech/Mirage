@@ -298,6 +298,27 @@ def search_product(article: str, name: str = None):
     return result
 
 
+def find_product_by_code(code: str, item: dict):
+    """Ищет по коду карточки «Виража», без выбора похожего товара."""
+    result = search_product(code)
+    if not result["site_ok"]:
+        raise ConnectionError("Сайт «Вираж» не ответил. Повторите поиск позже.")
+    matches = [candidate for candidate in result["candidates"]
+               if str(candidate.get("code") or "").strip() == code]
+    if not matches:
+        raise ValueError(f"Товар с кодом {code} не найден или у него нет цены на сайте.")
+    if len(matches) > 1:
+        raise ValueError(f"По коду {code} найдено несколько карточек. Проверьте код.")
+    cable = _cable_description(item["name"])
+    if cable:
+        compatible, incomplete = _match_cable(cable, item.get("unit"), matches)
+        if incomplete:
+            raise ValueError("Не удалось подтвердить характеристики или единицу продажи кабеля.")
+        if not compatible:
+            raise ValueError("По этому коду найден кабель с другими характеристиками или единицей продажи.")
+    return matches[0]
+
+
 def _nuxt_product_standard(soup, slug):
     script = soup.find("script", id="__NUXT_DATA__")
     if not script or not script.string:
