@@ -22,6 +22,8 @@ from fastapi import HTTPException, Request
 from agent import build_invoice_report, check_invoice
 
 API = "https://platform-api2.max.ru"
+PUBLIC_ORIGIN = os.environ.get("MIRAGE_PUBLIC_ORIGIN", "https://mirage.e5k.ru").rstrip("/")
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 WEBHOOK = "/api/max/webhook"
 EVENT_TYPES = ["message_created", "message_callback", "bot_started"]
 FILE_LIMIT = 25 * 1024 * 1024
@@ -89,7 +91,7 @@ class MaxApi:
             body["attachments"] = attachments
         if reply_to:
             body["link"] = {"type": "reply", "mid": reply_to}
-        for delay in (0, 1, 2, 4):
+        for delay in (0, 1, 2, 4, 8):
             if delay:
                 time.sleep(delay)
             try:
@@ -97,17 +99,20 @@ class MaxApi:
                     "user_id": user_id, "disable_link_preview": "true",
                 }, json=body)
             except MaxError as exc:
-                if exc.code != "attachment.not.ready" or delay == 4:
+                if exc.code != "attachment.not.ready" or delay == 8:
                     raise
 
     def upload(self, path, filename):
         target = self.request("POST", "/uploads", params={"type": "file"})
         with path.open("rb") as stream:
             response = requests.post(
-                media_url(target["url"]), files={"data": (filename, stream)},
+                media_url(target["url"]), files={"data": (filename, stream, XLSX_MIME)},
                 timeout=(5, 40), allow_redirects=False, verify=self.verify,
             )
-        return api_result(response).get("token") or target["token"]
+        token = api_result(response).get("token") or target.get("token")
+        if not isinstance(token, str) or not token:
+            raise MaxError(response.status_code, "upload.token.missing")
+        return token
 
 
 @dataclass
@@ -435,12 +440,23 @@ class ChatReconciler:
 
         pages = report_pages(lines, report_sections(report["items"]), details, invoice_heading)
         text = next(pages)
+        report_url = report.get("xlsx_url") or ""
+        report_path = Path(report_url.lstrip("/"))
+        step = "upload"
         try:
-            token = self.api.upload(Path(report["xlsx_url"].lstrip("/")), f"svodka_{ref}.xlsx")
+            token = self.api.upload(report_path, f"svodka_{ref}.xlsx")
+            step = "send"
             self.api.send(record.owner, text, buttons=buttons, file_token=token, reply_to=reply_to)
-        except (MaxError, requests.RequestException, OSError, KeyError, ValueError):
-            self.api.send(record.owner, text + f"\nExcel пока не отправлен. Повторите /отчёт {ref}.",
-                          buttons=buttons, reply_to=reply_to)
+        except (MaxError, requests.RequestException, OSError, KeyError, ValueError) as exc:
+            error = str(exc) if isinstance(exc, MaxError) else type(exc).__name__
+            LOGGER.warning("Excel MAX: report=%s step=%s error=%s", ref, step, error)
+            if re.fullmatch(r"/generated/svodka_[a-f0-9]{32}\.xlsx", report_url) and report_path.is_file():
+                buttons.append([{"type": "link", "text": "Скачать Excel",
+                                 "url": PUBLIC_ORIGIN + report_url}])
+                text += "\nExcel доступен по кнопке ниже."
+            else:
+                text += "\nФайл Excel недоступен. Отправьте счёт повторно."
+            self.api.send(record.owner, text, buttons=buttons, reply_to=reply_to)
         for page in pages:
             self.api.send(record.owner, page, reply_to=reply_to)
 
