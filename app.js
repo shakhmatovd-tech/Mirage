@@ -158,11 +158,16 @@ function render(rep, codeDrafts = new Map()) {
   rep.items.forEach((it) => {
     const tr = document.createElement("tr");
     tr.dataset.url = it.url || "";
+    const quantity = Number.isFinite(it.qty_invoice)
+      ? it.qty_invoice.toLocaleString("ru-RU", { maximumFractionDigits: 20 }) +
+        (it.unit_invoice ? " " + it.unit_invoice : "")
+      : "—";
     tr.innerHTML =
       "<td>" + it.no + "</td>" +
       "<td>" + (it.flag || "·") + "</td>" +
       "<td>" + esc(it.name_invoice) + "</td>" +
       "<td>" + esc(it.article || "—") + "</td>" +
+      "<td class='invoice-qty'>" + esc(quantity) + "</td>" +
       "<td>" + rub(it.price_invoice) + "</td>" +
       "<td>" + rub(it.price_site) + "</td>" +
       "<td>" + esc(it.diff_text || "—") + "</td>" +
@@ -217,7 +222,7 @@ function codeRetryRow({ no: itemNo, name_invoice: name }, draft) {
   const row = document.createElement("tr");
   row.className = "code-retry-row";
   row.innerHTML =
-    "<td colspan='9'><form class='code-retry-form'>" +
+    "<td colspan='10'><form class='code-retry-form'>" +
     "<label>Код Виража</label>" +
     "<input type='text' name='code' inputmode='numeric' pattern='[0-9]{1,20}' " +
     "maxlength='20' autocomplete='off' placeholder='Например, 94688' required>" +

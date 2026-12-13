@@ -28,6 +28,7 @@ SCHEMA = {
                "found_by_name": "bool", "ambiguous_match": "bool", "match_incomplete": "bool",
                "selected_from": "int",
                "base_price_for_reference": "float|null",
+               "qty_invoice": "float|null", "unit_invoice": "str|null",
                "price_invoice": "float|null",
                "price_site": "float|null", "diff": "float|null",
                "diff_pct": "float|null", "diff_text": "str|null", "line_diff": "float|null",
@@ -176,6 +177,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "match_incomplete": bool(site is None and (it.get("catalog_issue")
                                                        or it.get("search", {}).get("match_incomplete"))),
             "base_price_for_reference": float(base_price) if base_price is not None else None,
+            "qty_invoice": qty, "unit_invoice": inv_unit,
             "price_invoice": float(price_inv) if price_inv is not None else None,
             "price_site": float(price_site) if price_site is not None else None,
             "diff": float(diff) if diff is not None else None,
