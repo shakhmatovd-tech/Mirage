@@ -88,6 +88,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         selected_from = it.get("selected_from", 0)
         warnings = []
         if it.get("qty_restored"): warnings.append("количество восстановлено из суммы")
+        if it.get("unit_from_catalog"): warnings.append(f"единица «{it['unit']}» взята из справочника 1С")
         if not it.get("cross_ok", True): warnings.append("количество × цена ≠ сумма строки")
 
         qty = it.get("qty")
@@ -117,7 +118,10 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             warnings.append(f"объёмная цена от {tier['from']} — {_rub(price_site)}{base_note}")
         if site is None:
             flag = ""
-            if it.get("search", {}).get("match_incomplete"):
+            if it.get("catalog_issue"):
+                s_unverified += 1
+                status = it["catalog_issue"]
+            elif it.get("search", {}).get("match_incomplete"):
                 s_unverified += 1
                 status = "не удалось подтвердить характеристики или единицу продажи"
             else:
@@ -150,6 +154,8 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
                     under_total -= line_diff
             if it.get("manual_candidate"):
                 status += f" · код «Виража» {site['code']} · {site['title']}"
+            elif it.get("catalog_candidate"):
+                status += f" · по справочнику 1С {it['code_1c']} → «Вираж» {site['code']}"
             elif it.get("found_by_name"):
                 status += " · сопоставлено по названию"
             if selected_from > 1:
@@ -166,7 +172,8 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "article": it.get("article"), "name_site": (site or {}).get("title"),
             "url": (site or {}).get("url"), "found_by_name": it.get("found_by_name", False),
             "ambiguous_match": False, "selected_from": selected_from,
-            "match_incomplete": bool(site is None and it.get("search", {}).get("match_incomplete")),
+            "match_incomplete": bool(site is None and (it.get("catalog_issue")
+                                                       or it.get("search", {}).get("match_incomplete"))),
             "base_price_for_reference": float(base_price) if base_price is not None else None,
             "price_invoice": float(price_inv) if price_inv is not None else None,
             "price_site": float(price_site) if price_site is not None else None,
@@ -236,9 +243,9 @@ def _closest_candidate(matches, item, article):
 
 def _pick_candidate(it: dict):
     """Название определяет совпадение, артикул уточняет выбор или служит запасным ключом."""
-    manual = it.get("manual_candidate")
-    if manual:
-        return manual
+    direct = it.get("manual_candidate") or it.get("catalog_candidate")
+    if direct:
+        return direct
     search = it.get("search") or {}
     if search.get("match_incomplete"):
         return None

@@ -8,6 +8,7 @@ import json, math, re, time, threading, urllib.parse
 from decimal import Decimal
 import requests
 from bs4 import BeautifulSoup
+from catalog_1c import load_lookups, unit_key as catalog_unit_key
 
 BASE = "https://www.virage24.ru"
 SEARCH_API = BASE + "/api/virage/search?page={page}&term={term}"
@@ -308,9 +309,9 @@ def search_product(article: str, name: str = None, *, refresh=False):
     return result
 
 
-def find_product_by_code(code: str, item: dict):
+def find_product_by_code(code: str, item: dict, *, refresh=True):
     """Запрашивает актуальные цены по коду, даже если его уже искали в этом счёте."""
-    result = search_product(code, refresh=True)
+    result = search_product(code, refresh=refresh)
     if not result["site_ok"]:
         raise ConnectionError("Сайт «Вираж» не ответил. Повторите поиск позже.")
     matches = [candidate for candidate in result["candidates"]
@@ -386,11 +387,41 @@ def get_product_page(url: str):
     }
 
 
+def check_catalog_product(item, product):
+    """Используем только карточку с указанным кодом и той же единицей продажи."""
+    item["catalog_code"] = product.virage_code
+    if not item.get("unit") and product.unit:
+        item["unit"] = product.unit
+        item["unit_from_catalog"] = True
+    try:
+        candidate = find_product_by_code(product.virage_code, item, refresh=False)
+    except (ValueError, ConnectionError) as exc:
+        item["catalog_issue"] = f"Код «Виража» {product.virage_code} из справочника 1С: {exc}"
+        return
+    invoice_unit = catalog_unit_key(item.get("unit"))
+    site_unit = catalog_unit_key(candidate.get("unit"))
+    if not invoice_unit or invoice_unit != site_unit:
+        item["catalog_issue"] = (
+            f"Код «Виража» {product.virage_code}: единицы не подтверждены "
+            f"(1С «{item.get('unit') or '—'}», сайт «{candidate.get('unit') or '—'}»)"
+        )
+        return
+    item["catalog_candidate"] = candidate
+
+
 def check_items(items, progress=None):
     checked = []
-    for i, it in enumerate(items):
+    for i, (it, match) in enumerate(zip(items, load_lookups(items))):
         if progress and i % 10 == 0:
             progress(f"Позиция {i + 1} из {len(items)}…")
+        it = dict(it)
+        if match.issue:
+            it["catalog_issue"] = match.issue
+        elif match.product:
+            check_catalog_product(it, match.product)
+        if match.issue or match.product:
+            checked.append(it)
+            continue
         article = it.get("article") or ""
         name = it["name"]
         res = search_product(article, name)
@@ -400,7 +431,6 @@ def check_items(items, progress=None):
             matches, incomplete = _match_cable(cable, it.get("unit"), res["candidates"])
             res = {**res, "cable_matches": matches,
                    "match_incomplete": incomplete or res.get("incomplete", False)}
-        it = dict(it)
         it["search"] = res
         checked.append(it)
     return checked
