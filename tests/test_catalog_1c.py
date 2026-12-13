@@ -37,7 +37,7 @@ class CatalogTests(unittest.TestCase):
         wb = Workbook()
         wb.active.append([2026])
         wb.active.append(["Код", "Наименование", "Кол-во", "Ед.", "Цена", "Сумма"])
-        wb.active.append([70024, "Ящик серый Альфа Люкс", 2, "шт", 100, 200])
+        wb.active.append([70024, "Ящик серый Альфа Люкс", 2, "упак", 100, 200])
         wb.save(invoice)
         items = parse_invoice(invoice)
         self.assertEqual(items[0]["code_1c"], "70024")
@@ -47,7 +47,7 @@ class CatalogTests(unittest.TestCase):
             with patch.object(site_checker, "search_product", return_value={
                 "site_ok": True, "candidates": [
                     {"code": "70024", "url": "https://www.virage24.ru/product/wrong", "price": 1, "unit": "шт"},
-                    {"code": "218378", "url": "https://www.virage24.ru/product/right", "price": 90, "unit": "шт"},
+                    {"code": "218378", "url": "https://www.virage24.ru/product/right", "price": 90, "unit": "пач."},
                 ],
             }) as search:
                 checked = site_checker.check_items(items)
@@ -55,6 +55,28 @@ class CatalogTests(unittest.TestCase):
         row = build_report(checked)["items"][0]
         self.assertEqual((row["price_site"], row["line_diff"]), (90, 20))
         self.assertIn("70024 → «Вираж» 218378", row["status"])
+
+    def test_quantity_units_remain_distinct(self):
+        linen = {"name": "Плёнка", "qty": 2, "price": 100}
+        site = {"title": linen["name"], "code": "218378",
+                "url": "https://www.virage24.ru/product/right", "price": 90}
+        for invoice_unit, site_unit, expected in [
+            ("шт", "пач.", 10), ("упак", "шт", 10), ("погонный метр", "м", 10),
+            ("квадратные метры", "м²", 10), ("литр", "л.", 10),
+            ("пог. м", "м²", None), ("л", "шт", None), ("(50 м)", "м", None),
+        ]:
+            with self.subTest(invoice_unit=invoice_unit, site_unit=site_unit):
+                item = dict(linen, unit=invoice_unit,
+                            search={"candidates": [dict(site, unit=site_unit)]})
+                self.assertEqual(build_report([item])["items"][0]["diff"], expected)
+
+    def test_cable_price_per_metre_is_not_compared_with_coil(self):
+        cable = site_checker._cable_description("Провод ШВВП 2×0,75")
+        metre = {"title": "Провод ШВВП 2×0,75", "unit": "погонный метр"}
+        coil = {"title": "Провод ШВВП 2×0,75 /50/", "unit": "пач."}
+        self.assertEqual(site_checker._match_cable(cable, "пог. м", [metre, coil]), ([metre], False))
+        coil_spec = site_checker._cable_description(coil["title"])
+        self.assertEqual(site_checker._match_cable(coil_spec, "упак", [metre, coil]), ([coil], False))
 
     def test_packaging_mismatch_and_unavailable_code_do_not_choose_a_substitute(self):
         items = [{"code_1c": "ЦБ-42", "unit": "м", "name": "Кабель", "qty": 50, "price": 10},

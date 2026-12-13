@@ -8,7 +8,7 @@ import json, math, re, time, threading, urllib.parse
 from decimal import Decimal
 import requests
 from bs4 import BeautifulSoup
-from catalog_1c import load_lookups, unit_key as catalog_unit_key
+from catalog_1c import load_lookups, unit_key
 
 BASE = "https://www.virage24.ru"
 SEARCH_API = BASE + "/api/virage/search?page={page}&term={term}"
@@ -149,8 +149,7 @@ _CABLE_MARK = re.compile(r"\b(?:шввп|ввг|пвс|пугвв?|аввг|кг
 _CABLE_SIZE = re.compile(r"(?<!\w)(\d+)\s*[*xх×]\s*(\d+(?:[,.]\d+)?)(?![\d.,])", re.I)
 _CABLE_STANDARD = re.compile(r"\bгост\s+(\d+(?:[.\-–‑]\d+)+)", re.I)
 _CABLE_LENGTH = re.compile(r"/\s*(\d+(?:[,.]\d+)?)\s*/|(?<![\d.,])(\d+(?:[,.]\d+)?)\s*м(?!\w)", re.I)
-_METER_UNITS = {"м", "метр", "метра", "метров", "погм", "мп", "мпог"}
-_COIL_UNITS = {"шт", "штука", "штук", "бухта", "бухт", "рулон", "рул"}
+_COIL_UNITS = {"шт", "бухта", "бухт", "рул"}
 
 
 def _cable_description(name):
@@ -183,10 +182,6 @@ def _standard_id(value):
     return re.sub(r"[–‑]", "-", standard[1]) if standard else None
 
 
-def _unit_key(value):
-    return re.sub(r"[\s.]+", "", (value or "").lower())
-
-
 def _product_standard(url):
     with _lock:
         cached = _standard_cache.get(url)
@@ -204,7 +199,7 @@ def _product_standard(url):
 def _match_cable(cable, unit, candidates):
     matches = []
     incomplete = False
-    invoice_unit = _unit_key(unit)
+    invoice_unit = unit_key(unit)
     for candidate in candidates:
         product = _cable_description(candidate["title"])
         if not product or (product["mark"], product["sizes"]) != (cable["mark"], cable["sizes"]):
@@ -212,9 +207,9 @@ def _match_cable(cable, unit, candidates):
         if not cable["qualifiers"] <= product["qualifiers"]:
             continue
 
-        site_unit = _unit_key(candidate.get("unit"))
-        if invoice_unit in _METER_UNITS:
-            if site_unit not in _METER_UNITS:
+        site_unit = unit_key(candidate.get("unit"))
+        if invoice_unit == "м":
+            if site_unit != "м":
                 continue
         elif invoice_unit in _COIL_UNITS and cable["length"] is not None:
             if site_unit not in _COIL_UNITS or product["length"] != cable["length"]:
@@ -398,8 +393,8 @@ def check_catalog_product(item, product):
     except (ValueError, ConnectionError) as exc:
         item["catalog_issue"] = f"Код «Виража» {product.virage_code} из справочника 1С: {exc}"
         return
-    invoice_unit = catalog_unit_key(item.get("unit"))
-    site_unit = catalog_unit_key(candidate.get("unit"))
+    invoice_unit = unit_key(item.get("unit"))
+    site_unit = unit_key(candidate.get("unit"))
     if not invoice_unit or invoice_unit != site_unit:
         item["catalog_issue"] = (
             f"Код «Виража» {product.virage_code}: единицы не подтверждены "

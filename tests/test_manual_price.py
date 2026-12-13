@@ -54,7 +54,7 @@ class ManualPriceTests(unittest.TestCase):
         for item in (manual(None, 1, prices), manual(400, None, prices),
                      manual(400, 2, prices[1:]),
                      manual(400, 10, [prices[0], {"quantity_from": 10, "price": 0}]),
-                     dict(manual(400, 1, prices), unit="упак")):
+                     dict(manual(400, 1, prices), unit="м")):
             with self.subTest(item=item), self.assertRaises(PriceCheckError):
                 build_report([item])
         self.assertIsNone(site._make_candidate(product([{"price": 0}])))

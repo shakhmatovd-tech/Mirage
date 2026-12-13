@@ -15,6 +15,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import List, Optional
 
+from catalog_1c import unit_key
+
 SCHEMA = {
     "invoice": {"number": "str|null", "items": "int", "vat_note": "str|null"},
     "checked_at": "str", "region": "str",
@@ -33,8 +35,6 @@ SCHEMA = {
     "notes": ["str"],
 }
 
-_PACK_UNITS = {"упак", "уп", "пач", "пачка", "компл", "комплект", "набор", "наб"}
-_STOCK_UNITS = {"шт", "штука", "штук"}
 _CENT = Decimal("0.01")
 
 
@@ -100,8 +100,10 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         tier = _best_tier(tiers, qty)
         price_site = _price(tier["price"]) if tier else base_price
         diff = diff_pct = line_diff = None
-        inv_unit = (it.get("unit") or "").strip().lower().rstrip(".")
-        site_unit = ((site or {}).get("unit") or "").strip().lower().rstrip(".")
+        inv_unit = it.get("unit")
+        site_unit = (site or {}).get("unit")
+        inv_unit_key, site_unit_key = unit_key(inv_unit), unit_key(site_unit)
+        units_differ = inv_unit_key and site_unit_key and inv_unit_key != site_unit_key
         issue = None
         if price_inv is None:
             issue = "в счёте нет корректной цены за единицу"
@@ -110,8 +112,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             price_site = None
         elif price_site is None:
             issue = "на сайте нет действующей цены для количества из счёта"
-        elif ((site_unit in _STOCK_UNITS and inv_unit in _PACK_UNITS) or
-              (inv_unit in _STOCK_UNITS and site_unit in _PACK_UNITS)):
+        elif units_differ:
             issue = f"единицы различаются, в счёте «{inv_unit}», на сайте «{site_unit}»"
         if tier and price_site is not None:
             base_note = f", базовая {_rub(base_price)}" if base_price is not None else ""
@@ -182,7 +183,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "line_diff": float(line_diff) if line_diff is not None else None,
             "stock": (site or {}).get("stock_text"), "status": status, "warnings": warnings,
         })
-        if site and site.get("stock") is not None and it.get("qty") is not None:
+        if site and not units_differ and site.get("stock") is not None and it.get("qty") is not None:
             try:
                 if float(site["stock"]) < it["qty"]:
                     unit = site.get("unit") or "шт"
