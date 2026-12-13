@@ -125,6 +125,27 @@ def money(amount):
     return f"{amount:,.2f} ₽".replace(",", " ").replace(".", ",")
 
 
+def expensive_positions(items):
+    for row in items:
+        diff = row.get("diff")
+        if diff is None or diff <= 0:
+            continue
+        name = " ".join(row["name_invoice"].split())
+        if len(name) > 180:
+            name = name[:179] + "…"
+        line_diff = row.get("line_diff")
+        total = (f"переплата за строку {money(line_diff)}" if line_diff is not None
+                 else "переплата за строку не рассчитана")
+        yield (f"№{row['no']} · {name}\n"
+               f"За единицу: в счёте {money(row['price_invoice'])}, "
+               f"на сайте {money(row['price_site'])}. Дороже на {money(diff)}, {total}.")
+
+
+def fits_message(text):
+    # Запас для сообщения об ошибке отправки Excel и перевода строки.
+    return len(text.encode("utf-16-le")) // 2 <= 3800
+
+
 def download(url, path):
     with requests.get(
         media_url(url), stream=True, timeout=(5, 20),
@@ -348,28 +369,49 @@ class ChatReconciler:
             f"Счёт {number[:100]} · сверка {ref}",
             f"Позиций {len(report['items'])}. Совпали или дешевле {totals['ok']}, дороже {totals['over']}.",
             f"Не найдено {totals['not_found']}, не подтверждено {totals['unverified']}.",
-            f"Переплата {money(totals['overpay_total'])}.",
+            f"Общая переплата {money(totals['overpay_total'])}.",
         ]
         if prefix:
             lines.insert(0, prefix + "\n")
+        details = []
         if report["notes"]:
-            lines.append(report["notes"][0][:240])
+            details.append("Примечание · " + report["notes"][0][:240])
         missing = [row for row in report["items"] if not row.get("url")]
         buttons = [[{"type": "callback", "text": f"Уточнить №{row['no']}",
                      "payload": f"mirage:{ref}:{row['no']}"}] for row in missing[:5]]
         if missing:
-            lines.append("Позиции для уточнения")
-            lines.extend(f"№{row['no']} · {row['name_invoice'][:140]}" for row in missing[:5])
+            details.append("Позиции для уточнения")
+            details.extend(f"№{row['no']} · {row['name_invoice'][:140]}" for row in missing[:5])
             if len(missing) > 5:
-                lines.append(f"Ещё {len(missing) - 5} позиций — в Excel.")
-            lines.append(f"Для любой позиции без карточки отправьте /код {ref} НОМЕР КОД.")
-        text = "\n".join(lines)
+                details.append(f"Ещё {len(missing) - 5} позиций — в Excel.")
+            details.append(f"Для любой позиции без карточки отправьте /код {ref} НОМЕР КОД.")
+
+        expensive = list(expensive_positions(report["items"]))
+        more = "Продолжение списка — в следующих сообщениях."
+        first_page = []
+        if expensive:
+            lines.extend(("", "Дороже в счёте"))
+            for entry in expensive:
+                if not fits_message("\n".join(lines + first_page + [entry, more, ""] + details)):
+                    break
+                first_page.append(entry)
+        remaining = expensive[len(first_page):]
+        text = "\n".join(lines + first_page + ([more] if remaining else []) + [""] + details).rstrip()
         try:
             token = self.api.upload(Path(report["xlsx_url"].lstrip("/")), f"svodka_{ref}.xlsx")
             self.api.send(record.owner, text, buttons=buttons, file_token=token, reply_to=reply_to)
         except (MaxError, requests.RequestException, OSError, KeyError, ValueError):
             self.api.send(record.owner, text + f"\nExcel пока не отправлен. Повторите /отчёт {ref}.",
                           buttons=buttons, reply_to=reply_to)
+        heading = f"Счёт {number[:100]} · сверка {ref}\nДороже в счёте · продолжение"
+        if remaining:
+            page = [heading]
+            for entry in remaining:
+                if not fits_message("\n".join(page + [entry])):
+                    self.api.send(record.owner, "\n".join(page), reply_to=reply_to)
+                    page = [heading]
+                page.append(entry)
+            self.api.send(record.owner, "\n".join(page), reply_to=reply_to)
 
 
 def attach_chat_webhook(app, token, correct_item):
