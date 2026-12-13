@@ -38,7 +38,11 @@ th { text-align:left; color:var(--muted); font-weight:600; padding:6px 4px;
 td { padding:8px 4px; border-bottom:1px solid #eceff3; vertical-align:top; }
 tr:active { background:rgba(7,119,255,.06); }
 td:nth-child(2) { width:24px; font-size:15px; }
-#items-table .invoice-qty { font-weight:700; }
+#items-table .invoice-qty, #items-table .invoice-price { font-weight:700; }
+#items-table .stock-enough { color:var(--ok); }
+#items-table .stock-short { color:var(--bad); }
+html[data-theme="dark"] #items-table .stock-enough { color:#81c784; }
+html[data-theme="dark"] #items-table .stock-short { color:#ff8a80; }
 a { color:var(--accent); text-decoration:none; }
 #toast { position:fixed; left:12px; right:12px; bottom:18px; background:#333;
   color:#fff; padding:12px; border-radius:12px; font-size:14px; z-index:99; }

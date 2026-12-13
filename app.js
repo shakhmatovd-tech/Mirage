@@ -162,16 +162,19 @@ function render(rep, codeDrafts = new Map()) {
       ? it.qty_invoice.toLocaleString("ru-RU", { maximumFractionDigits: 20 }) +
         (it.unit_invoice ? " " + it.unit_invoice : "")
       : "—";
+    let stockClass = "";
+    if (it.stock && it.stock_sufficient === true) stockClass = "stock-enough";
+    if (it.stock && it.stock_sufficient === false) stockClass = "stock-short";
     tr.innerHTML =
       "<td>" + it.no + "</td>" +
       "<td>" + (it.flag || "·") + "</td>" +
       "<td>" + esc(it.name_invoice) + "</td>" +
       "<td>" + esc(it.article || "—") + "</td>" +
       "<td class='invoice-qty'>" + esc(quantity) + "</td>" +
-      "<td>" + rub(it.price_invoice) + "</td>" +
+      "<td class='invoice-price'>" + rub(it.price_invoice) + "</td>" +
       "<td>" + rub(it.price_site) + "</td>" +
       "<td>" + esc(it.diff_text || "—") + "</td>" +
-      "<td>" + esc(it.stock || "—") + "</td>" +
+      "<td class='" + stockClass + "'>" + esc(it.stock || "—") + "</td>" +
       "<td>" + esc(it.status) + "</td>";
     if (it.url) tr.addEventListener("click", () => openLink(it.url));
     tb.appendChild(tr);

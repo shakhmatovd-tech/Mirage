@@ -9,6 +9,7 @@
 - остаток меньше количества счёта — прямое предупреждение в notes.
 """
 import datetime
+import math
 import uuid
 import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -32,7 +33,7 @@ SCHEMA = {
                "price_invoice": "float|null",
                "price_site": "float|null", "diff": "float|null",
                "diff_pct": "float|null", "diff_text": "str|null", "line_diff": "float|null",
-               "stock": "str|null", "status": "str", "warnings": ["str"]}],
+               "stock": "str|null", "stock_sufficient": "bool|null", "status": "str", "warnings": ["str"]}],
     "notes": ["str"],
 }
 
@@ -93,7 +94,7 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
         if not it.get("cross_ok", True): warnings.append("количество × цена ≠ сумма строки")
 
         qty = it.get("qty")
-        if qty is not None and qty <= 0:
+        if qty is not None and (not math.isfinite(qty) or qty <= 0):
             qty = None
         price_inv = _price(it.get("price"))
         base_price = _price((site or {}).get("price"))
@@ -169,6 +170,17 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             status += " · " + "; ".join(warnings)
         diff_text = (f"{'+' if diff > 0 else ''}{diff:.2f} ₽ ({diff_pct}%)".replace(".", ",")
                      if diff is not None else None)
+        stock_sufficient = None
+        if site and qty is not None and inv_unit_key and inv_unit_key == site_unit_key:
+            try:
+                available = float(site.get("stock"))
+            except (TypeError, ValueError):
+                available = None
+            if available is not None and math.isfinite(available) and available >= 0:
+                stock_sufficient = available >= qty
+            if stock_sufficient is False:
+                notes.append(f"Позиция {i}: остаток {site['stock']} {site_unit} меньше "
+                             f"количества в счёте — перепроверьте наличие")
         items.append({
             "no": i, "flag": flag, "name_invoice": it["name"],
             "article": it.get("article"), "name_site": (site or {}).get("title"),
@@ -183,16 +195,9 @@ def build_report(checked: List[dict], meta: Optional[dict] = None) -> dict:
             "diff": float(diff) if diff is not None else None,
             "diff_pct": float(diff_pct) if diff_pct is not None else None, "diff_text": diff_text,
             "line_diff": float(line_diff) if line_diff is not None else None,
-            "stock": (site or {}).get("stock_text"), "status": status, "warnings": warnings,
+            "stock": (site or {}).get("stock_text"), "stock_sufficient": stock_sufficient,
+            "status": status, "warnings": warnings,
         })
-        if site and not units_differ and site.get("stock") is not None and it.get("qty") is not None:
-            try:
-                if float(site["stock"]) < it["qty"]:
-                    unit = site.get("unit") or "шт"
-                    notes.append(f"Позиция {i}: остаток {site['stock']} {unit} меньше "
-                                 f"количества в счёте — перепроверьте наличие")
-            except (TypeError, ValueError):
-                pass
     if checked and all(not it.get("manual_candidate") and it.get("search", {}).get("site_ok") is False
                        for it in checked):
         notes.append("Сайт был недоступен — цены не проверены, отчёт неполный")
