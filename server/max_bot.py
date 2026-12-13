@@ -14,6 +14,7 @@ from threading import BoundedSemaphore, Lock
 import time
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 import requests
 from fastapi import HTTPException, Request
@@ -124,9 +125,9 @@ def money(amount):
     return f"{amount:,.2f} ₽".replace(",", " ").replace(".", ",")
 
 
-def download(payload, path):
+def download(url, path):
     with requests.get(
-        media_url(payload.get("url") or ""), stream=True, timeout=(5, 20),
+        media_url(url), stream=True, timeout=(5, 20),
         allow_redirects=False, verify=os.environ.get("MAX_CA_BUNDLE") or True,
     ) as response:
         if response.status_code != 200:
@@ -138,6 +139,22 @@ def download(payload, path):
                 if count > FILE_LIMIT:
                     raise ValueError("Файл больше 25 МБ. Отправьте счёт меньшего размера.")
                 stream.write(chunk)
+
+
+def invoice_suffix(path):
+    with path.open("rb") as stream:
+        header = stream.read(1024)
+    if b"%PDF-" in header:
+        return ".pdf"
+    if header.startswith(b"PK\x03\x04"):
+        try:
+            with ZipFile(path) as workbook:
+                workbook.getinfo("[Content_Types].xml")
+                workbook.getinfo("xl/workbook.xml")
+            return ".xlsx"
+        except (BadZipFile, KeyError):
+            pass
+    raise ValueError("Полученный файл не распознан как PDF или XLSX.")
 
 
 class ChatReconciler:
@@ -228,7 +245,7 @@ class ChatReconciler:
 
     def message(self, user_id, message):
         body = message["body"]
-        files = [entry["payload"] for entry in body.get("attachments") or []
+        files = [entry for entry in body.get("attachments") or []
                  if entry.get("type") == "file"]
         if files:
             if len(files) != 1:
@@ -261,16 +278,17 @@ class ChatReconciler:
         self.api.send(user_id, HELP if not text.startswith("/код") else
                       "Введите /код, номер сверки, номер позиции и код товара через пробел.")
 
-    def reconcile(self, user_id, payload, mid):
-        suffix = Path(payload.get("filename") or "").suffix.lower()
-        if suffix not in {".pdf", ".xlsx"}:
-            raise ValueError("Прикрепите счёт в PDF или XLSX.")
-        if (payload.get("size") or 0) > FILE_LIMIT:
+    def reconcile(self, user_id, attachment, mid):
+        payload = attachment.get("payload") or {}
+        size = payload.get("size") or attachment.get("size")
+        if isinstance(size, int) and size > FILE_LIMIT:
             raise ValueError("Файл больше 25 МБ. Отправьте счёт меньшего размера.")
+        url = media_url(payload.get("url") or attachment.get("url") or "")
         self.api.send(user_id, "Счёт принят. Сверяю цены с сайтом «Виража»…", reply_to=mid)
         with TemporaryDirectory(prefix="mirage-max-") as directory:
-            path = Path(directory) / ("invoice" + suffix)
-            download(payload, path)
+            received = Path(directory) / "attachment"
+            download(url, received)
+            path = received.rename(received.with_suffix(invoice_suffix(received)))
             checked, meta = check_invoice(path)
         report = build_invoice_report(checked, meta)
         ref = uuid4().hex[:12]
