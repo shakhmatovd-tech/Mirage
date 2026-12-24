@@ -57,6 +57,18 @@ a { color:var(--accent); text-decoration:none; }
 .code-retry-message { width:100%; color:var(--muted); }
 .code-retry-message:empty { display:none; }
 
+/* ---------- Консультант: сканер EAN-13 ---------- */
+.barcode-manual { display:flex; gap:8px; margin-top:10px; }
+.barcode-manual input { flex:1; min-width:0; padding:10px 12px; border:1px solid var(--muted);
+  border-radius:10px; background:var(--card); color:var(--text); font:inherit; }
+.scan-frame { position:relative; border-radius:12px; overflow:hidden; background:#000;
+  aspect-ratio:3/4; max-width:320px; margin:0 auto; }
+.scan-frame video { width:100%; height:100%; object-fit:cover; display:block; }
+.scan-frame::after { content:""; position:absolute; left:8%; right:8%; top:38%; height:2px;
+  background:rgba(255,72,72,.9); box-shadow:0 0 8px rgba(255,72,72,.8); }
+.barcode-buttons { display:flex; gap:8px; margin-top:10px; }
+.barcode-buttons .btn-copy-links { flex:1; min-height:38px; }
+
 @media (max-width: 580px) {
   .code-retry-form { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .code-retry-form input { width:100%; }

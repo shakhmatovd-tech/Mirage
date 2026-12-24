@@ -43,7 +43,7 @@ async function auth() {
 
 /* ---------- UI helpers ---------- */
 function show(id) {
-  ["screen-upload", "screen-progress", "screen-report"].forEach(
+  ["screen-upload", "screen-progress", "screen-report", "screen-scan"].forEach(
     (s) => { $(s).hidden = s !== id; }
   );
 }
@@ -340,6 +340,181 @@ function openLink(url) {
 $("btn-close").addEventListener("click", () => {
   if (inMax() && window.WebApp.close) window.WebApp.close();
   else toast("Закрытие работает только внутри MAX");
+});
+
+/* ---------- Консультант: сканер штрихкода EAN-13 ----------
+   Символика по ГОСТ ISO/IEC 15420-2010: контрольная цифра считается
+   по приложению А (веса 1 и 3 поочерёдно, модуль 10). База соответствия
+   «штрихкод → артикул» подгружается из data/barcodes.json — её заполнят
+   вместе с прайсом; до этого сканер только валидирует коды. */
+const ZXING_CDN = "https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js";
+let barcodeDb = null;
+let barcodeDbCount = 0;
+let codeReader = null;
+let scanning = false;
+
+function ean13CheckDigit(digits12) {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(digits12[i]) * (i % 2 === 0 ? 1 : 3);
+  const rest = sum % 10;
+  return rest === 0 ? 0 : 10 - rest;
+}
+
+function isValidEan13(code) {
+  code = String(code || "").trim();
+  return /^\d{13}$/.test(code) && ean13CheckDigit(code.slice(0, 12)) === Number(code[12]);
+}
+
+function loadScriptOnce(src) {
+  if (window.ZXing) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error("Не удалось загрузить модуль распознавания"));
+    document.head.appendChild(script);
+  });
+}
+
+async function loadBarcodeDb() {
+  if (barcodeDb) return barcodeDb;
+  const response = await fetch("data/barcodes.json?v=" + Date.now(), { cache: "no-cache" });
+  if (response.status === 404) return (barcodeDb = []);
+  if (!response.ok) throw new Error("База штрихкодов не загрузилась (" + response.status + ")");
+  const data = await response.json();
+  // Формат базы: массив [{"barcode": "460...", "article": "...", "name": "...", "url": "..."}]
+  // или объект {"460...": {"article": "...", "name": "...", "url": "..."}} — оба принимаются.
+  if (Array.isArray(data)) {
+    barcodeDb = data.filter((entry) => entry && entry.barcode && entry.article);
+  } else if (data && typeof data === "object") {
+    barcodeDb = Object.entries(data)
+      .filter(([, entry]) => entry && entry.article)
+      .map(([barcode, entry]) => ({
+        barcode: barcode,
+        article: entry.article,
+        name: entry.name,
+        url: entry.url,
+      }));
+  } else {
+    barcodeDb = [];
+  }
+  return barcodeDb;
+}
+
+function findBarcodeEntry(code) {
+  return barcodeDb ? barcodeDb.find((entry) => String(entry.barcode).trim() === code) : null;
+}
+
+function openVirageArticle(entry) {
+  const url = entry.url ||
+    "https://www.virage24.ru/search?term=" + encodeURIComponent(entry.article);
+  openLink(url);
+}
+
+function renderBarcodeResult(code, entry) {
+  const card = $("barcode-result");
+  let html;
+  if (!isValidEan13(code)) {
+    html = "<h2>Код не прошёл проверку</h2>" +
+      "<p class='bad'>Код <b>" + esc(code) + "</b> не соответствует ГОСТ ISO/IEC 15420: " +
+      "не сходится контрольная цифра. Проверьте цифры вручную или отсканируйте заново.</p>";
+  } else if (entry) {
+    html = "<h2>Товар найден</h2>" +
+      "<p>Штрихкод: <b>" + esc(code) + "</b> · контрольная цифра: ✅</p>" +
+      "<p>Артикул: <b>" + esc(entry.article) + "</b>" +
+      (entry.name ? "<br>" + esc(entry.name) : "") + "</p>" +
+      "<div class='barcode-buttons'>" +
+      "<button type='button' class='btn-copy-links' data-open-article>Цена и остаток на сайте</button>" +
+      "<button type='button' class='btn-copy-links' data-rescan>Сканировать ещё</button>" +
+      "</div>";
+  } else {
+    html = "<h2>Штрихкод не найден в базе</h2>" +
+      "<p>Код <b>" + esc(code) + "</b> корректен (контрольная цифра ✅), но соответствия " +
+      "«штрихкод → артикул» пока нет: база " +
+      (barcodeDbCount === 0
+        ? "пустая — штрихкоды загрузят вместе с прайсом"
+        : "заполнена, но этого кода в ней нет") + ".</p>" +
+      "<div class='barcode-buttons'>" +
+      "<button type='button' class='btn-copy-links' data-rescan>Сканировать ещё</button>" +
+      "</div>";
+  }
+  card.innerHTML = html;
+  card.hidden = false;
+  const openButton = card.querySelector("[data-open-article]");
+  if (openButton) openButton.addEventListener("click", () => openVirageArticle(entry));
+  const rescanButton = card.querySelector("[data-rescan]");
+  if (rescanButton) rescanButton.addEventListener("click", startScan);
+}
+
+async function handleBarcode(rawCode) {
+  const code = String(rawCode || "").trim();
+  let entry = null;
+  try {
+    const db = await loadBarcodeDb();
+    barcodeDbCount = db.length;
+    entry = findBarcodeEntry(code);
+    if (db.length === 0) {
+      const hint = $("barcode-hint");
+      hint.textContent = "База «штрихкод → артикул» пока пустая. Штрихкоды загрузят вместе с прайсом — после этого сканер заработает в полный режим.";
+      hint.hidden = false;
+    }
+  } catch (err) {
+    toast(err.message || "База штрихкодов недоступна");
+  }
+  renderBarcodeResult(code, entry);
+  window.scrollTo(0, 0);
+}
+
+async function startScan() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast("Камера недоступна — введите код вручную");
+    return;
+  }
+  try {
+    await loadScriptOnce(ZXING_CDN);
+    show("screen-scan");
+    scanning = true;
+    if (!codeReader) {
+      codeReader = new ZXing.BrowserMultiFormatReader(
+        new Map([[ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13]]]), 150);
+    }
+    $("scan-status").textContent = "Наведите камеру на штрихкод…";
+    await codeReader.decodeFromVideoDevice(null, $("scan-video"), (result) => {
+      if (!scanning || !result) return;
+      const text = result.getText();
+      if (isValidEan13(text)) {
+        stopScan();
+        handleBarcode(text);
+      }
+    });
+  } catch (err) {
+    scanning = false;
+    const video = $("scan-video");
+    if (video && video.srcObject) {
+      video.srcObject.getTracks().forEach((track) => track.stop());
+      video.srcObject = null;
+    }
+    toast("Камера недоступна: " + (err.message || err.name || "неизвестная ошибка"));
+    show("screen-upload");
+  }
+}
+
+function stopScan() {
+  scanning = false;
+  try { if (codeReader) codeReader.reset(); } catch (e) {}
+  const video = $("scan-video");
+  if (video && video.srcObject) {
+    video.srcObject.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+  }
+  show("screen-upload");
+}
+
+$("btn-scan").addEventListener("click", startScan);
+$("btn-scan-cancel").addEventListener("click", stopScan);
+$("barcode-manual").addEventListener("submit", (event) => {
+  event.preventDefault();
+  handleBarcode($("barcode-input").value);
 });
 
 initMax();

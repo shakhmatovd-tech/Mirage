@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Сверка счетов — Вираж Красноярск</title>
-<link rel="stylesheet" href="styles.css?v=7">
+<link rel="stylesheet" href="styles.css?v=8">
 <script src="https://st.max.ru/js/max-web-app.js"></script>
 </head>
 <body>
@@ -25,6 +25,31 @@
     <button id="btn-go" class="btn-primary" disabled>Сверить</button>
     <p class="hint">Цены берутся с живых страниц сайта в момент сверки.
     Счёт на ~50 позиций обрабатывается 1–2 минуты.</p>
+  </section>
+
+  <section class="card" id="scan-card">
+    <h2>Консультант: проверка по штрихкоду</h2>
+    <p class="lead">Отсканируйте EAN-13 с упаковки — приложение проверит
+    контрольную цифру по ГОСТ ISO/IEC 15420, найдёт артикул в базе
+    и откроет актуальную цену и остаток на сайте «Вираж».</p>
+    <button id="btn-scan" class="btn-primary">Сканировать штрихкод</button>
+    <form id="barcode-manual">
+      <input type="text" id="barcode-input" inputmode="numeric" pattern="[0-9]{13}"
+        maxlength="13" autocomplete="off" placeholder="4601234567890" aria-label="EAN-13">
+      <button type="submit" class="btn-copy-links">Ввести вручную</button>
+    </form>
+    <p class="hint" id="barcode-hint" hidden></p>
+  </section>
+
+  <section class="card" id="barcode-result" hidden></section>
+</main>
+
+<main id="screen-scan" hidden>
+  <section class="card">
+    <h2>Сканер EAN-13</h2>
+    <div class="scan-frame"><video id="scan-video" playsinline muted></video></div>
+    <p id="scan-status" class="hint">Запрашиваем доступ к камере…</p>
+    <button type="button" id="btn-scan-cancel" class="btn-secondary">Отменить сканирование</button>
   </section>
 </main>
 
@@ -60,6 +85,6 @@
 </main>
 
 <div id="toast" role="status" hidden></div>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>
