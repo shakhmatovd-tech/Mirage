@@ -465,14 +465,62 @@ async function handleBarcode(rawCode) {
   window.scrollTo(0, 0);
 }
 
+/* Доступ к камере в MAX — двухуровневый: сначала разрешение на уровне MAX
+   для конкретного мини-приложения (PermissionsManager), затем системное или
+   браузерное разрешение через getUserMedia. Без первого шага getUserMedia
+   получает NotAllowedError («Permission denied»). */
+async function requestCameraAccessViaMax() {
+  const pm = window.WebApp && window.WebApp.PermissionsManager;
+  if (!pm || !pm.requestAccess) return true;
+  try {
+    if (pm.init) await pm.init();
+    const info = await pm.requestAccess(["camera"], "Сканирование штрихкода");
+    const camera = info && info.camera;
+    if (camera && camera.appAccessGranted) return true;
+    // Доступ на уровне MAX не выдан — ведём пользователя в настройки MAX.
+    if (pm.openMaxSettings) {
+      try { pm.openMaxSettings(); } catch (e) {}
+      return false;
+    }
+    return true;
+  } catch (err) {
+    // Bridge недоступен или вернул ошибку — пробуем обычный путь getUserMedia.
+    return true;
+  }
+}
+
+function cameraErrorMessage(err) {
+  const name = (err && err.name) || "";
+  const msg = (err && err.message) || "";
+  if (name === "NotAllowedError" || name === "PermissionDeniedError" || /permission/i.test(msg)) {
+    return "Камера заблокирована. Разрешите доступ: настройки телефона → Приложения → MAX → Разрешения → Камера → Разрешить, затем заново откройте сканер. Или введите код вручную.";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "Камера не найдена на устройстве — введите код вручную.";
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "Камера занята другим приложением — закройте его и попробуйте снова, или введите код вручную.";
+  }
+  if (!window.isSecureContext) {
+    return "Камера доступна только по защищённому соединению (HTTPS).";
+  }
+  return "Камера недоступна (" + (name || msg || "неизвестная ошибка") + ") — введите код вручную.";
+}
+
 async function startScan() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     toast("Камера недоступна — введите код вручную");
     return;
   }
+  show("screen-scan");
+  $("scan-status").textContent = "Запрашиваем доступ к камере…";
+  if (!(await requestCameraAccessViaMax())) {
+    toast("Доступ к камере запрещён в настройках MAX. Разрешите его там — мини-приложение перезапустится, затем снова откройте сканер. А пока код можно ввести вручную.");
+    show("screen-upload");
+    return;
+  }
   try {
     await loadScriptOnce(ZXING_CDN);
-    show("screen-scan");
     scanning = true;
     if (!codeReader) {
       codeReader = new ZXing.BrowserMultiFormatReader(
@@ -494,7 +542,7 @@ async function startScan() {
       video.srcObject.getTracks().forEach((track) => track.stop());
       video.srcObject = null;
     }
-    toast("Камера недоступна: " + (err.message || err.name || "неизвестная ошибка"));
+    toast(cameraErrorMessage(err));
     show("screen-upload");
   }
 }
