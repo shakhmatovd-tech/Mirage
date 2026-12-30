@@ -32,6 +32,78 @@ MAX_REPORTS = 256
 LOGGER = logging.getLogger(__name__)
 REPORT_ID = r"[a-f0-9]{12}"
 HELP = "Прикрепите счёт в PDF или XLSX. Я сверю цены с «Виражом» в Красноярске и пришлю отчёт Excel."
+PAGE_SIZE = 5
+CATEGORIES = (
+    ("over", "Дороже в счёте", "❌"),
+    ("missing", "Не найдено на сайте", "🔎"),
+    ("unverified", "Не подтверждено", "⚠️"),
+    ("ok", "Совпали или дешевле", "✅"),
+)
+CATEGORY_NAMES = {key: title for key, title, _ in CATEGORIES}
+
+
+def button(text, payload):
+    return {"type": "callback", "text": text, "payload": payload}
+
+
+def nav(ref, action):
+    return f"mirage:nav:{ref}:{action}"
+
+
+def home_button():
+    return [button("🏠 Главное меню", "mirage:menu:home")]
+
+
+def category_key(row):
+    diff = row.get("diff")
+    if diff is None:
+        return "unverified" if row.get("url") or row.get("match_incomplete") else "missing"
+    return "over" if diff > 0 else "ok"
+
+
+def report_menu(ref, report):
+    counts = {key: 0 for key in CATEGORY_NAMES}
+    for row in report["items"]:
+        counts[category_key(row)] += 1
+    return [[button(f"{icon} {title} ({counts[key]})", nav(ref, f"list:{key}:1"))]
+            for key, title, icon in CATEGORIES] + [
+        [button("📥 Получить Excel", nav(ref, "excel"))],
+        [button("📎 Проверить новый счёт", "mirage:menu:new")],
+        home_button(),
+    ]
+
+
+def category_page(ref, report, key, page):
+    rows = [row for row in report["items"] if category_key(row) == key]
+    total = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(1, min(page, total))
+    subset = rows[(page - 1) * PAGE_SIZE:page * PAGE_SIZE]
+    lines = [f"{CATEGORY_NAMES[key]} ({len(rows)}) · стр. {page}/{total}", ""]
+    lines.extend(position_label(row) for row in subset)
+    if subset:
+        lines.extend(("", "Выберите номер позиции."))
+    else:
+        lines.append("В этом разделе нет позиций.")
+    buttons = [[button(str(row["no"]), nav(ref, f"row:{key}:{page}:{row['no']}"))
+                for row in subset]] if subset else []
+    paging = []
+    if page > 1:
+        paging.append(button("◀️ Пред.", nav(ref, f"list:{key}:{page - 1}")))
+    if page < total:
+        paging.append(button("След. ▶️", nav(ref, f"list:{key}:{page + 1}")))
+    if paging:
+        buttons.append(paging)
+    buttons.extend([[button("⬅️ Назад к отчёту", nav(ref, "summary"))], home_button()])
+    return "\n".join(lines), buttons
+
+
+def virage_link(url):
+    if not isinstance(url, str):
+        return False
+    parsed = urlsplit(url)
+    return (parsed.scheme == "https" and parsed.netloc == "www.virage24.ru"
+            and len(url) <= 2048)
+
 
 
 def webhook_secret(token):
@@ -239,6 +311,7 @@ class ChatReconciler:
         self.correct_item = correct_item
         self.reports = OrderedDict()
         self.seen = OrderedDict()
+        self.pending = OrderedDict()
         self.lock = Lock()
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="max-chat")
         self.slots = BoundedSemaphore(32)
@@ -287,9 +360,9 @@ class ChatReconciler:
     def handle(self, user_id, kind, event):
         try:
             if kind == "bot_started":
-                self.api.send(user_id, HELP)
+                self.home(user_id)
             elif kind == "message_callback":
-                self.prompt(user_id, event["callback"])
+                self.callback(user_id, event["callback"])
             else:
                 self.message(user_id, event["message"])
         except HTTPException as exc:
@@ -319,6 +392,131 @@ class ChatReconciler:
             raise ValueError("Эта сверка недоступна для уточнения. Пришлите счёт заново.")
         return report
 
+    def clear_pending(self, user_id):
+        with self.lock:
+            self.pending.pop(user_id, None)
+
+    def home(self, user_id):
+        self.clear_pending(user_id)
+        self.api.send(user_id, "Mirage 01 · Сверка счетов\nВыберите действие.", buttons=[
+            [button("📎 Проверить счёт", "mirage:menu:new")],
+            [button("📋 Последняя сверка", "mirage:menu:last")],
+        ])
+
+    def latest(self, user_id):
+        now = time.monotonic()
+        with self.lock:
+            return next((ref for ref, record in reversed(self.reports.items())
+                         if record.owner == user_id and now - record.created < REPORT_TTL), None)
+
+    def show_upload(self, user_id):
+        self.clear_pending(user_id)
+        self.api.send(user_id, HELP, buttons=[home_button()])
+
+    def summary_view(self, user_id, ref):
+        record = self.get_report(user_id, ref)
+        with record.delivery_lock:
+            report = record.job["status"]["report"]
+            self.api.send(user_id, self.summary_text(ref, report),
+                          buttons=report_menu(ref, report))
+
+    @staticmethod
+    def summary_text(ref, report, prefix=""):
+        totals = report["summary"]
+        number = str(report["invoice"]["number"] or "без номера")
+        lines = [
+            f"Счёт {number[:100]} · сверка {ref}",
+            f"Позиций {len(report['items'])}. Совпали или дешевле {totals['ok']}, дороже {totals['over']}.",
+            f"Не найдено {totals['not_found']}, не подтверждено {totals['unverified']}.",
+            f"Общая переплата {money(totals['overpay_total'])}.",
+        ]
+        if prefix:
+            lines.insert(0, prefix + "\n")
+        if report["notes"]:
+            lines.append("Примечание · " + report["notes"][0][:240])
+        lines.append("\nВыберите раздел отчёта.")
+        return "\n".join(lines)
+
+    def show_category(self, user_id, ref, key, page):
+        record = self.get_report(user_id, ref)
+        with record.delivery_lock:
+            text, buttons = category_page(ref, record.job["status"]["report"], key, page)
+            self.api.send(user_id, text, buttons=buttons)
+
+    def show_position(self, user_id, ref, key, page, no):
+        record = self.get_report(user_id, ref)
+        with record.delivery_lock:
+            row = next((r for r in record.job["status"]["report"]["items"] if r["no"] == no), None)
+            if row is None:
+                raise ValueError("Позиция отсутствует в счёте.")
+            qty = row.get("qty_invoice")
+            sufficient = row.get("stock_sufficient")
+            stock_icon = "🟢 " if sufficient is True else "🔴 " if sufficient is False else ""
+            text = "\n".join([
+                position_label(row),
+                "",
+                f"Требуется по счёту: {qty if qty is not None else '—'} {row.get('unit_invoice') or ''}",
+                f"Цена в счёте: {money(row.get('price_invoice'))}",
+                f"Цена на сайте: {money(row.get('price_site'))}",
+                f"Разница за единицу: {row.get('diff_text') or '—'}",
+                f"Разница за строку: {money(row.get('line_diff'))}",
+                f"{stock_icon}В наличии: {row.get('stock') or '—'}",
+                "",
+                str(row.get("status") or "")[:1200],
+            ])
+            buttons = []
+            if virage_link(row.get("url")):
+                buttons.append([{"type": "link", "text": "Открыть товар на сайте", "url": row["url"]}])
+            if not row.get("url"):
+                buttons.append([button("Уточнить код товара", nav(ref, f"code:{key}:{page}:{no}"))])
+            buttons.extend([[button("⬅️ Назад к списку", nav(ref, f"list:{key}:{page}"))], home_button()])
+            self.api.send(user_id, text, buttons=buttons)
+
+    def callback(self, user_id, callback):
+        payload = callback.get("payload") or ""
+        if not isinstance(payload, str) or not payload.startswith("mirage:"):
+            return
+        self.api.request("POST", "/answers", params={"callback_id": callback["callback_id"]},
+                         json={"notification": "Открываю…"})
+        if payload == "mirage:menu:home":
+            self.home(user_id)
+            return
+        self.clear_pending(user_id)
+        if payload == "mirage:menu:new":
+            self.show_upload(user_id)
+            return
+        if payload == "mirage:menu:last":
+            ref = self.latest(user_id)
+            if ref:
+                self.summary_view(user_id, ref)
+            else:
+                self.api.send(user_id, "Сохранённых сверок нет. Прикрепите новый счёт.",
+                              buttons=[[button("📎 Проверить счёт", "mirage:menu:new")], home_button()])
+            return
+        # Старые кнопки уточнения в ранее отправленных отчётах остаются рабочими.
+        old = re.fullmatch(rf"mirage:({REPORT_ID}):([1-9][0-9]{{0,8}})", payload)
+        if old:
+            self.prompt(user_id, old[1], int(old[2]), "missing", 1)
+            return
+        match = re.fullmatch(rf"mirage:nav:({REPORT_ID}):(summary|excel|list|row|code)(?::(over|missing|unverified|ok):([1-9][0-9]{{0,8}})(?::([1-9][0-9]{{0,8}}))?)?", payload)
+        if not match:
+            return
+        ref, action, key, page, no = match.groups()
+        if action in ("summary", "excel") and key is None:
+            if action == "summary":
+                self.summary_view(user_id, ref)
+            else:
+                record = self.get_report(user_id, ref)
+                with record.delivery_lock:
+                    self.send_report(record, ref, record.job["status"]["report"])
+        elif action == "list" and key and not no:
+            self.show_category(user_id, ref, key, int(page))
+        elif action in ("row", "code") and key and no:
+            if action == "row":
+                self.show_position(user_id, ref, key, int(page), int(no))
+            else:
+                self.prompt(user_id, ref, int(no), key, int(page))
+
     def message(self, user_id, message):
         body = message["body"]
         files = [entry for entry in body.get("attachments") or []
@@ -326,16 +524,22 @@ class ChatReconciler:
         if files:
             if len(files) != 1:
                 raise ValueError("Пришлите по одному счёту в сообщении.")
+            self.clear_pending(user_id)
             self.reconcile(user_id, files[0], body["mid"])
             return
         text = (body.get("text") or "").strip()
+        if text.lower() in ("/start", "/menu", "/меню", "главное меню"):
+            self.home(user_id)
+            return
         match = re.fullmatch(rf"/код\s+({REPORT_ID})\s+([1-9][0-9]{{0,8}})\s+([0-9]{{1,20}})", text, re.I)
         if match:
             ref, no, code = match.groups()
+            self.clear_pending(user_id)
             self.retry(user_id, ref.lower(), int(no), code)
             return
         download_command = re.fullmatch(rf"/отчёт\s+({REPORT_ID})", text, re.I)
         if download_command:
+            self.clear_pending(user_id)
             ref = download_command[1].lower()
             record = self.get_report(user_id, ref)
             with record.delivery_lock:
@@ -349,10 +553,25 @@ class ChatReconciler:
                 target = next(((ref, entry.prompts[mid]) for ref, entry in self.reports.items()
                                if entry.owner == user_id and mid in entry.prompts), None)
             if target:
+                self.clear_pending(user_id)
                 self.retry(user_id, *target, text)
                 return
-        self.api.send(user_id, HELP if not text.startswith("/код") else
-                      "Введите /код, номер сверки, номер позиции и код товара через пробел.")
+        if re.fullmatch(r"[0-9]{1,20}", text):
+            with self.lock:
+                target = self.pending.pop(user_id, None)
+            if target:
+                try:
+                    self.retry(user_id, *target, text)
+                except (ValueError, HTTPException):
+                    # Сохранить возможность ввести правильный код после ошибки.
+                    with self.lock:
+                        self.pending.setdefault(user_id, target)
+                    raise
+                return
+        if text.startswith("/код"):
+            self.api.send(user_id, "Введите /код, номер сверки, номер позиции и код товара через пробел.")
+        else:
+            self.home(user_id)
 
     def reconcile(self, user_id, attachment, mid):
         payload = attachment.get("payload") or {}
@@ -377,35 +596,32 @@ class ChatReconciler:
         with record.delivery_lock:
             self.send_report(record, ref, report, reply_to=mid)
 
-    def prompt(self, user_id, callback):
-        match = re.fullmatch(rf"mirage:({REPORT_ID}):([1-9][0-9]{{0,8}})", callback.get("payload") or "")
-        if not match:
-            return
-        self.api.request("POST", "/answers", params={"callback_id": callback["callback_id"]},
-                         json={"notification": "Уточнение позиции"})
-        ref, no_text = match.groups()
-        no = int(no_text)
+    def prompt(self, user_id, ref, no, key, page):
         record = self.get_report(user_id, ref)
-        with record.job["lock"]:
+        with record.delivery_lock:
             items = record.job["status"]["report"]["items"]
-            row = items[no - 1] if no <= len(items) else None
-        if not row or row.get("url"):
-            raise ValueError("Эта позиция уже уточнена или отсутствует в счёте.")
-        term = quote(row["name_invoice"], safe="")
-        buttons = [[{"type": "link", "text": "Искать на сайте",
-                     "url": "https://www.virage24.ru/search?term=" + term}]] if len(term) < 1900 else []
-        sent = self.api.send(
-            user_id,
-            f"Позиция №{no} · {row['name_invoice'][:200]}\n"
-            f"Ответьте на это сообщение кодом товара с сайта «Виража» или отправьте "
-            f"/код {ref} {no} КОД, подставив цифры вместо КОД.",
-            buttons=buttons,
-        )
-        mid = sent["message"]["body"]["mid"]
-        with self.lock:
-            record.prompts[mid] = no
-            if len(record.prompts) > 32:
-                record.prompts.popitem(last=False)
+            row = next((r for r in items if r["no"] == no), None)
+            if not row or row.get("url"):
+                raise ValueError("Эта позиция уже уточнена или отсутствует в счёте.")
+            term = quote(row["name_invoice"], safe="")
+            buttons = [[{"type": "link", "text": "Искать на сайте",
+                         "url": "https://www.virage24.ru/search?term=" + term}]] if len(term) < 1900 else []
+            buttons.extend([[button("⬅️ Назад к позиции", nav(ref, f"row:{key}:{page}:{no}"))], home_button()])
+            sent = self.api.send(
+                user_id,
+                f"Позиция №{no} · {row['name_invoice'][:200]}\n"
+                "Отправьте следующим сообщением цифровой код товара с сайта «Виража».",
+                buttons=buttons,
+            )
+            mid = sent["message"]["body"]["mid"]
+            with self.lock:
+                record.prompts[mid] = no
+                if len(record.prompts) > 32:
+                    record.prompts.popitem(last=False)
+                self.pending[user_id] = (ref, no)
+                self.pending.move_to_end(user_id)
+                if len(self.pending) > MAX_REPORTS:
+                    self.pending.popitem(last=False)
 
     def retry(self, user_id, ref, no, code):
         record = self.get_report(user_id, ref)
@@ -418,28 +634,8 @@ class ChatReconciler:
             self.send_report(record, ref, report, prefix=text)
 
     def send_report(self, record, ref, report, *, prefix="", reply_to=None):
-        totals = report["summary"]
-        number = report["invoice"]["number"] or "без номера"
-        invoice_heading = f"Счёт {number[:100]} · сверка {ref}"
-        lines = [
-            invoice_heading,
-            f"Позиций {len(report['items'])}. Совпали или дешевле {totals['ok']}, дороже {totals['over']}.",
-            f"Не найдено {totals['not_found']}, не подтверждено {totals['unverified']}.",
-            f"Общая переплата {money(totals['overpay_total'])}.",
-        ]
-        if prefix:
-            lines.insert(0, prefix + "\n")
-        details = []
-        if report["notes"]:
-            details.append("Примечание · " + report["notes"][0][:240])
-        missing = [row for row in report["items"] if not row.get("url")]
-        buttons = [[{"type": "callback", "text": f"Уточнить №{row['no']}",
-                     "payload": f"mirage:{ref}:{row['no']}"}] for row in missing[:5]]
-        if missing:
-            details.append(f"Для любой позиции без карточки отправьте /код {ref} НОМЕР КОД.")
-
-        pages = report_pages(lines, report_sections(report["items"]), details, invoice_heading)
-        text = next(pages)
+        text = self.summary_text(ref, report, prefix)
+        buttons = report_menu(ref, report)
         report_url = report.get("xlsx_url") or ""
         report_path = Path(report_url.lstrip("/"))
         step = "upload"
@@ -457,8 +653,6 @@ class ChatReconciler:
             else:
                 text += "\nФайл Excel недоступен. Отправьте счёт повторно."
             self.api.send(record.owner, text, buttons=buttons, reply_to=reply_to)
-        for page in pages:
-            self.api.send(record.owner, page, reply_to=reply_to)
 
 
 def attach_chat_webhook(app, token, correct_item):
